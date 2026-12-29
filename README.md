@@ -122,6 +122,18 @@ Model: openrouter:openai/gpt-4o-mini
 
 ---
 
+### `wikibench_visualize.py`
+
+Renders the Wikipedia link “web” around a run: surrounding links in grey,
+the optimal path in blue, the model's path in red, and shared pages in purple.
+Outputs a self-contained interactive HTML file (pan/zoom/drag/hover, no
+internet or external JS needed) plus an optional PNG.
+
+### `wikibench_webui.py`
+
+Small dependency-free local web UI for browsing runs in `results/` and opening
+the interactive path visualizations.
+
 ### `wikibench_benchmark.py`
 
 Batch runner and leaderboard aggregator. Accepts CSV/YAML/JSON task files with
@@ -299,7 +311,32 @@ titles or `$WIKIBENCH_START_POOL`).
 
 ---
 
-### 6. Docker
+### 6. Visualize a run's path web
+
+```bash
+# Interactive HTML + PNG for a single-run result file
+./wikibench_visualize.py results/<run>.json
+
+# Visualize one run from a batch file
+./wikibench_visualize.py --batch results/<batch>.json --run 0
+
+# Open automatically, or customize depth / output
+./wikibench_visualize.py results/<run>.json --depth 2 --open
+./wikibench_visualize.py results/<run>.json --format png --out path.png
+```
+
+Colors: **blue** = optimal path, **red** = model path, **purple** = shared,
+**grey** = surrounding links. Output goes to `results/viz/`.
+
+### 7. Local web UI
+
+```bash
+./wikibench_webui.py --open        # http://127.0.0.1:8000
+```
+
+Lists benchmark runs and renders their path webs on demand.
+
+### 8. Docker
 
 ```bash
 docker build -t wikibench .
