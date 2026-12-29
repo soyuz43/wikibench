@@ -8,3 +8,5 @@ cache
 results
 *.log
 .env
+secrets.local
+.secrets.local

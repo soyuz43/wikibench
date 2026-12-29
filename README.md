@@ -122,6 +122,18 @@ Model: openrouter:openai/gpt-4o-mini
 
 ---
 
+### `wikibench_visualize.py`
+
+Renders the Wikipedia link “web” around a run: surrounding links in grey,
+the optimal path in blue, the model's path in red, and shared pages in purple.
+Outputs a self-contained interactive HTML file (pan/zoom/drag/hover, no
+internet or external JS needed) plus an optional PNG.
+
+### `wikibench_webui.py`
+
+Small dependency-free local web UI for browsing runs in `results/` and opening
+the interactive path visualizations.
+
 ### `wikibench_benchmark.py`
 
 Batch runner and leaderboard aggregator. Accepts CSV/YAML/JSON task files with
@@ -299,7 +311,46 @@ titles or `$WIKIBENCH_START_POOL`).
 
 ---
 
-### 6. Docker
+### 6. Visualize a run's path web
+
+```bash
+# Interactive HTML + PNG for a single-run result file
+./wikibench_visualize.py results/<run>.json
+
+# Visualize one run from a batch file
+./wikibench_visualize.py --batch results/<batch>.json --run 0
+
+# Open automatically, or customize depth / output
+./wikibench_visualize.py results/<run>.json --depth 2 --open
+./wikibench_visualize.py results/<run>.json --format png --out path.png
+```
+
+Colors: **blue** = optimal path, **red** = model path, **purple** = shared,
+**grey** = surrounding links. Output goes to `results/viz/`.
+
+### 7. Local web UI
+
+```bash
+./wikibench_webui.py --open        # http://127.0.0.1:8000
+```
+
+A local front end for the CLI:
+
+- choose a provider and **searchable model dropdown** (OpenRouter catalogue, local Ollama models, etc.)
+- auto-reads API keys from the environment or from `secrets.local` in the repo root
+  (supports `export KEY=value` and `KEY=value` lines)
+- **Random** start-article button, or paste a Wikipedia URL / type a title for start and target
+- configure max steps/retries, BFS depth, seed, and optional optimal-path comparison
+- run an episode, view scores, and open the interactive path visualization
+- browse recorded runs and the leaderboard
+
+Example `secrets.local`:
+
+```bash
+export OPENROUTER_API_KEY=sk-or-...
+```
+
+### 8. Docker
 
 ```bash
 docker build -t wikibench .
