@@ -28,6 +28,7 @@ import argparse
 import json
 import os
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -129,6 +130,8 @@ def load_run(path: Path, run_index: int = 0) -> Dict[str, Any]:
 
     return {
         "source_file": str(path),
+        "is_batch": isinstance(data.get("runs"), list),
+        "run_index": run_index,
         "meta": meta,
         "summary": summary,
         "trace": trace,
@@ -227,6 +230,19 @@ async def build_graph(
     agent_set = {_norm(x) for x in agent_path}
     optimal_set = {_norm(x) for x in optimal_path}
 
+    # Always include the recorded path edges themselves, even if Wikipedia's
+    # fetched link list is truncated or a page fetch failed.
+    for path in (agent_path, optimal_path):
+        for u, v in zip(path, path[1:]):
+            if not u or not v:
+                continue
+            if u not in G:
+                G.add_node(u)
+            if v not in G and G.number_of_nodes() < max_nodes:
+                G.add_node(v)
+            if v in G:
+                G.add_edge(u, v)
+
     # Breadth-first expansion from the path nodes.
     frontier = list(path_nodes)
     visited = set(path_nodes)
@@ -253,9 +269,13 @@ async def build_graph(
                 links_cache[node] = links
                 for link in links[:max_links_per_node]:
                     if link not in G:
+                        # Respect the node budget for *new* surrounding nodes,
+                        # while still allowing edges between existing nodes.
+                        if G.number_of_nodes() >= max_nodes:
+                            continue
                         G.add_node(link)
                     G.add_edge(node, link)
-                    if link not in visited and len(visited) < max_nodes:
+                    if link not in visited:
                         visited.add(link)
                         new_frontier.append(link)
             frontier = new_frontier
@@ -282,7 +302,34 @@ async def build_graph(
 # HTML rendering
 # ---------------------------------------------------------------------------
 
+def _norm_pair(u: str, v: str) -> Tuple[str, str]:
+    return (_norm(u), _norm(v))
+
+
+def _path_pairs(path: List[str]) -> set:
+    return {
+        _norm_pair(u, v)
+        for u, v in zip(path, path[1:])
+        if u and v
+    }
+
+
+def _edge_kind(u: str, v: str, agent_pairs: set, optimal_pairs: set) -> str:
+    pair = _norm_pair(u, v)
+    in_a = pair in agent_pairs
+    in_o = pair in optimal_pairs
+    if in_a and in_o:
+        return "both"
+    if in_a:
+        return "agent"
+    if in_o:
+        return "optimal"
+    return "neighbor"
+
+
 def _payload_for_html(G: nx.DiGraph, run: Dict[str, Any]) -> Dict[str, Any]:
+    agent_pairs = _path_pairs(run.get("agent_path") or [])
+    optimal_pairs = _path_pairs(run.get("optimal_path") or [])
     nodes = []
     for n, d in G.nodes(data=True):
         nodes.append({
@@ -291,7 +338,8 @@ def _payload_for_html(G: nx.DiGraph, run: Dict[str, Any]) -> Dict[str, Any]:
             "role": d.get("role", "neighbor"),
             "on_agent": bool(d.get("on_agent")),
             "on_optimal": bool(d.get("on_optimal")),
-            "url": "https://en.wikipedia.org/wiki/" + n.replace(" ", "_"),
+            "url": "https://en.wikipedia.org/wiki/"
+                   + urllib.parse.quote(n.replace(" ", "_"), safe=""),
         })
     edges = []
     seen = set()
@@ -300,7 +348,11 @@ def _payload_for_html(G: nx.DiGraph, run: Dict[str, Any]) -> Dict[str, Any]:
         if key in seen:
             continue
         seen.add(key)
-        edges.append({"source": u, "target": v})
+        edges.append({
+            "source": u,
+            "target": v,
+            "kind": _edge_kind(u, v, agent_pairs, optimal_pairs),
+        })
     return {
         "nodes": nodes,
         "edges": edges,
@@ -420,6 +472,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   const DATA = JSON.parse(document.getElementById('payload').textContent);
   const COLORS = DATA.colors;
   const META = DATA.meta;
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+    });
+  }
 
   document.getElementById('m-model').textContent = META.model || '-';
   document.getElementById('m-provider').textContent = META.provider || '-';
@@ -433,7 +490,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     if (!path || !path.length) return '<span class="pathline">not available</span>';
     return path.map(function (p, i) {
       return (i ? ' <span class="arrows">&#8594;</span> ' : '') +
-             '<b>' + String(p).replace(/_/g,' ') + '</b>';
+             '<b>' + esc(String(p).replace(/_/g,' ')) + '</b>';
     }).join('');
   }
   document.getElementById('p-optimal').innerHTML = pathHtml(META.optimal_path);
@@ -450,7 +507,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   const byId = {};
   nodes.forEach(function (n) { byId[n.id] = n; });
   const edges = DATA.edges.map(function (e) {
-    return { s: byId[e.source], t: byId[e.target] };
+    return { s: byId[e.source], t: byId[e.target], kind: e.kind || 'neighbor' };
   }).filter(function (e) { return e.s && e.t; });
 
   // Seed positions: paths laid out along a gentle arc, neighbours scattered.
@@ -541,12 +598,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     // edges
     edges.forEach(function (e) {
       const s = e.s, t = e.t;
-      const pathEdge = (s.on_agent && t.on_agent) || (s.on_optimal && t.on_optimal);
       ctx.beginPath();
       ctx.moveTo(s.x, s.y); ctx.lineTo(t.x, t.y);
-      if (s.on_agent && t.on_agent) { ctx.strokeStyle = 'rgba(209,36,47,.85)'; ctx.lineWidth = 2.4 / scale; }
-      else if (s.on_optimal && t.on_optimal) { ctx.strokeStyle = 'rgba(31,111,235,.85)'; ctx.lineWidth = 2.4 / scale; }
-      else if (pathEdge) { ctx.strokeStyle = 'rgba(130,80,223,.55)'; ctx.lineWidth = 1.6 / scale; }
+      if (e.kind === 'both') { ctx.strokeStyle = 'rgba(130,80,223,.9)'; ctx.lineWidth = 2.8 / scale; }
+      else if (e.kind === 'agent') { ctx.strokeStyle = 'rgba(209,36,47,.85)'; ctx.lineWidth = 2.4 / scale; }
+      else if (e.kind === 'optimal') { ctx.strokeStyle = 'rgba(31,111,235,.85)'; ctx.lineWidth = 2.4 / scale; }
       else { ctx.strokeStyle = 'rgba(154,160,166,.18)'; ctx.lineWidth = 1 / scale; }
       ctx.stroke();
     });
@@ -606,7 +662,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     const n = pick(ev.clientX, ev.clientY);
     if (n) {
       const r = cv.getBoundingClientRect();
-      tip.innerHTML = '<b>' + n.label + '</b><br><span class="role">' + n.role +
+      tip.innerHTML = '<b>' + esc(n.label) + '</b><br><span class="role">' + esc(n.role) +
         (n.on_agent && n.on_optimal ? ' · on both paths' :
          n.on_agent ? ' · model path' : n.on_optimal ? ' · optimal path' : '') +
         '</span><br><span class="role">click to open on Wikipedia</span>';
@@ -698,9 +754,23 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 """
 
 
-def render_html(G: nx.DiGraph, run: Dict[str, Any], out_path: Path) -> Path:
+def _serialize_payload(payload: Dict[str, Any]) -> str:
+    """Serialize JSON for safe embedding inside a <script> element."""
+    text = json.dumps(payload, ensure_ascii=False)
+    return (
+        text.replace("<", "\\u003c")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+    )
+
+
+def render_html_string(G: nx.DiGraph, run: Dict[str, Any]) -> str:
     payload = _payload_for_html(G, run)
-    html = HTML_TEMPLATE.replace("__PAYLOAD__", json.dumps(payload, ensure_ascii=False))
+    return HTML_TEMPLATE.replace("__PAYLOAD__", _serialize_payload(payload))
+
+
+def render_html(G: nx.DiGraph, run: Dict[str, Any], out_path: Path) -> Path:
+    html = render_html_string(G, run)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(html, encoding="utf-8")
     return out_path
@@ -716,11 +786,15 @@ def render_png(G: nx.DiGraph, run: Dict[str, Any], out_path: Path) -> Path:
     fig, ax = plt.subplots(figsize=(14, 9), facecolor="#0d1117")
     ax.set_facecolor("#0d1117")
 
+    agent_pairs = _path_pairs(run.get("agent_path") or [])
+    optimal_pairs = _path_pairs(run.get("optimal_path") or [])
+
     path_edges = []
+    edge_kinds = {}
     for u, v in G.edges():
-        su, sv = G.nodes[u], G.nodes[v]
-        if (su.get("on_agent") and sv.get("on_agent")) or \
-           (su.get("on_optimal") and sv.get("on_optimal")):
+        kind = _edge_kind(u, v, agent_pairs, optimal_pairs)
+        edge_kinds[(u, v)] = kind
+        if kind != "neighbor":
             path_edges.append((u, v))
 
     nx.draw_networkx_edges(
@@ -728,18 +802,18 @@ def render_png(G: nx.DiGraph, run: Dict[str, Any], out_path: Path) -> Path:
         edge_color="#3a4149", alpha=0.35, width=0.7, ax=ax, arrows=False,
     )
 
-    # Draw path edges manually so we control the colors and arrowheads.
+    # Draw recorded/path edges manually so we control colors and arrowheads.
     for u, v in G.edges():
-        su, sv = G.nodes[u], G.nodes[v]
-        x1, y1 = pos[u]; x2, y2 = pos[v]
-        if su.get("on_agent") and sv.get("on_agent"):
-            color, width, z = "#d1242f", 2.6, 4
-        elif su.get("on_optimal") and sv.get("on_optimal"):
-            color, width, z = "#1f6feb", 2.6, 3
-        elif (su.get("on_agent") or su.get("on_optimal")) and (sv.get("on_agent") or sv.get("on_optimal")):
-            color, width, z = "#8250df", 1.4, 2
-        else:
+        kind = edge_kinds.get((u, v), "neighbor")
+        if kind == "neighbor":
             continue
+        x1, y1 = pos[u]; x2, y2 = pos[v]
+        if kind == "both":
+            color, width, z = "#8250df", 2.8, 3
+        elif kind == "agent":
+            color, width, z = "#d1242f", 2.6, 4
+        else:  # optimal
+            color, width, z = "#1f6feb", 2.6, 2
         ax.annotate(
             "", xy=(x2, y2), xytext=(x1, y1),
             arrowprops=dict(arrowstyle="-|>", color=color, lw=width,
@@ -787,6 +861,8 @@ def render_png(G: nx.DiGraph, run: Dict[str, Any], out_path: Path) -> Path:
 
 def _default_out(run: Dict[str, Any], ext: str) -> Path:
     stem = Path(run["source_file"]).stem
+    if run.get("is_batch"):
+        stem += f"_run{run.get('run_index', 0)}"
     return RESULTS_DIR / "viz" / f"{stem}.{ext}"
 
 

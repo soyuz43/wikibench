@@ -28,6 +28,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -82,6 +83,7 @@ from wikibench_backends import (  # noqa: E402
     detect_providers,
     get_backend,
     list_openrouter_models,
+    resolve_provider,
 )
 from wikibench_ollama_harness import (  # noqa: E402
     compute_optimal_path,
@@ -92,10 +94,9 @@ from wikibench_ollama_harness import (  # noqa: E402
 )
 from wikibench_scoring import AXES, score_run  # noqa: E402
 from wikibench_visualize import (  # noqa: E402
-    HTML_TEMPLATE,
-    _payload_for_html,
     build_graph,
     load_run,
+    render_html_string,
 )
 
 # Optional: leaderboard builder
@@ -105,6 +106,7 @@ except Exception:  # pragma: no cover
     build_leaderboard = None  # type: ignore
 
 _MODEL_CACHE: Dict[str, Any] = {}
+_RUN_TOKEN = secrets.token_hex(32)
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +226,11 @@ def _fetch_openai_models(base_url: str, api_key: str) -> List[str]:
 
 
 def models_for_provider(provider: str, refresh: bool = False) -> Dict[str, Any]:
+    if provider == "auto":
+        try:
+            provider = resolve_provider("auto", None)
+        except BackendError as e:
+            return {"provider": "auto", "models": [], "error": str(e)}
     cache_key = provider
     if not refresh and cache_key in _MODEL_CACHE:
         cached = _MODEL_CACHE[cache_key]
@@ -296,9 +303,12 @@ def run_episode(payload: Dict[str, Any]) -> Dict[str, Any]:
     if not start or not target:
         raise ValueError("Both start and target articles are required.")
 
-    max_steps = int(payload.get("max_steps") or 20)
-    max_retries = int(payload.get("max_retries") or 2)
-    max_depth = int(payload.get("max_depth") or 6)
+    max_steps_raw = payload.get("max_steps")
+    max_steps = int(20 if max_steps_raw in (None, "") else max_steps_raw)
+    max_retries_raw = payload.get("max_retries")
+    max_retries = int(2 if max_retries_raw in (None, "") else max_retries_raw)
+    max_depth_raw = payload.get("max_depth")
+    max_depth = int(6 if max_depth_raw in (None, "") else max_depth_raw)
     seed_raw = payload.get("seed")
     seed = int(seed_raw) if seed_raw not in (None, "") else None
     compare = bool(payload.get("compare"))
@@ -581,6 +591,7 @@ fetch('/api/config').then(function (r) { return r.json(); }).then(function (cfg)
   if (cfg.default_provider) {
     document.getElementById('provider').value = cfg.default_provider;
   }
+  RUN_TOKEN = cfg.csrf_token || '';
   loadModels();
 });
 
@@ -590,6 +601,7 @@ const modelEl = document.getElementById('model');
 const listEl = document.getElementById('model-list');
 const hintEl = document.getElementById('model-hint');
 let MODELS = [];
+let RUN_TOKEN = '';
 
 function renderModelList(filter) {
   const q = (filter || '').trim().toLowerCase();
@@ -630,11 +642,14 @@ modelEl.addEventListener('blur', function () {
   setTimeout(function () { listEl.classList.remove('show'); }, 120);
 });
 
+let modelRequestSeq = 0;
 function loadModels() {
   const provider = providerEl.value;
+  const reqId = ++modelRequestSeq;
   hintEl.textContent = 'Loading models...';
   fetch('/api/models?provider=' + encodeURIComponent(provider)).then(function (r) { return r.json(); })
     .then(function (data) {
+      if (reqId !== modelRequestSeq || providerEl.value !== provider) return;
       MODELS = data.models || [];
       if (data.error) {
         hintEl.textContent = data.error;
@@ -643,6 +658,7 @@ function loadModels() {
       }
       if (document.activeElement === modelEl) renderModelList(modelEl.value);
     }).catch(function (e) {
+      if (reqId !== modelRequestSeq || providerEl.value !== provider) return;
       hintEl.textContent = 'Could not load models: ' + e;
     });
 }
@@ -686,7 +702,7 @@ runBtn.addEventListener('click', function () {
   document.getElementById('result-body').innerHTML = '<span class="muted">Working...</span>';
   fetch('/api/run', {
     method: 'POST',
-    headers: {'Content-Type': 'application/json'},
+    headers: {'Content-Type': 'application/json', 'X-WikiBench-Token': RUN_TOKEN},
     body: JSON.stringify(payload)
   }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, data: d}; }); })
     .then(function (res) {
@@ -870,6 +886,7 @@ class Handler(BaseHTTPRequestHandler):
                     (SCRIPT_DIR / n).exists() for n in ("secrets.local", ".secrets.local")
                 ),
                 "default_provider": default_provider,
+                "csrf_token": _RUN_TOKEN,
             })
             return
 
@@ -916,8 +933,7 @@ class Handler(BaseHTTPRequestHandler):
                     run.get("start"), run.get("target"),
                     depth=depth, max_nodes=400,
                 ))
-                payload = _payload_for_html(G, run)
-                html = HTML_TEMPLATE.replace("__PAYLOAD__", json.dumps(payload, ensure_ascii=False))
+                html = render_html_string(G, run)
                 self._send(200, "text/html; charset=utf-8", html.encode("utf-8"))
             except Exception as e:
                 self._send(500, "text/plain; charset=utf-8",
@@ -931,6 +947,25 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path != "/api/run":
             self._send(404, "text/plain; charset=utf-8", b"Not found")
             return
+
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            self._send(415, "text/plain; charset=utf-8", b"Content-Type must be application/json")
+            return
+
+        token = self.headers.get("X-WikiBench-Token") or ""
+        if not token or not secrets.compare_digest(token, _RUN_TOKEN):
+            self._send(403, "text/plain; charset=utf-8", b"Missing or invalid request token")
+            return
+
+        origin = self.headers.get("Origin")
+        if origin:
+            host = self.headers.get("Host") or ""
+            allowed_origins = {f"http://{host}", f"https://{host}"}
+            if origin not in allowed_origins:
+                self._send(403, "text/plain; charset=utf-8", b"Cross-origin run requests are not allowed")
+                return
+
         try:
             payload = self._read_json()
             result = run_episode(payload)
