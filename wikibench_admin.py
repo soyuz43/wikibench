@@ -19,7 +19,10 @@ import os
 import sys
 import shutil
 import argparse
-import readline  # optional, improves shell UX
+try:
+    import readline  # optional, improves shell UX (not available on Windows)
+except ImportError:  # pragma: no cover - platform dependent
+    readline = None
 from dotenv import load_dotenv
 
 # ---------------------------------------------------------------------------
@@ -30,7 +33,7 @@ load_dotenv()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_DIR = os.path.join(BASE_DIR, "cache")
-DEBUG = bool(int(os.getenv("WIKIBENCH_DEBUG", "0")))
+DEBUG = os.getenv("WIKIBENCH_DEBUG", "0").strip().lower() in ("1", "true", "yes", "on")
 
 # ---------------------------------------------------------------------------
 # Logging helpers (consistent with wikibench_pathfinder_async.py)

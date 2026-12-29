@@ -13,6 +13,7 @@ Efficient Wikipedia link pathfinder with:
 """
 
 import os
+import sys
 import json
 import time
 import asyncio
@@ -26,9 +27,16 @@ from dotenv import load_dotenv
 from wikibench_linkextractor import extract_link_titles
 
 # Load environment variables from .env file if present
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 load_dotenv()
 
-CACHE_DIR = "./cache"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+CACHE_DIR = os.path.join(SCRIPT_DIR, "cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 
 # ----------------------------------------------------------------------
@@ -61,7 +69,11 @@ HEADERS = {
 
 # Politeness / concurrency (defaults: ~6 rps; 8 concurrent connections)
 MAX_RPS = float(os.getenv("WIKIBENCH_MAX_RPS", "6"))
-MAX_CONCURRENCY = int(os.getenv("WIKIBENCH_MAX_CONCURRENCY", "8"))
+MAX_CONCURRENCY = int(
+    os.getenv("WIKIBENCH_MAX_CONCURRENCY")
+    or os.getenv("WIKIBENCH_CONCURRENCY")
+    or "8"
+)
 MAX_RETRIES = 5
 
 # ------------------------------------------------------
@@ -144,7 +156,7 @@ class RateLimiter:
 rate_limiter = RateLimiter(MAX_RPS)
 
 
-async def fetch_visible_links(session: aiohttp.ClientSession, title: str):
+async def fetch_visible_links(session: aiohttp.ClientSession, title: str, limiter=None):
     """
     Fetch visible article links using the shared HTML link extractor.
 
@@ -166,7 +178,7 @@ async def fetch_visible_links(session: aiohttp.ClientSession, title: str):
     attempt = 0
     html = None
     while attempt < MAX_RETRIES:
-        await rate_limiter.acquire()
+        await (limiter or rate_limiter).acquire()
         attempt += 1
         try:
             async with session.get(url, allow_redirects=True) as resp:
@@ -203,11 +215,11 @@ async def fetch_visible_links(session: aiohttp.ClientSession, title: str):
     return final_links
 
 
-async def verify_path(session: aiohttp.ClientSession, path: list[str]) -> bool:
+async def verify_path(session: aiohttp.ClientSession, path: list[str], limiter=None) -> bool:
     """Re-verify each hop as a real visible link."""
     debug(f"[VERIFY] Verifying path: {' -> '.join(path)}")
     for src, dst in zip(path, path[1:]):
-        out = await fetch_visible_links(session, src)
+        out = await fetch_visible_links(session, src, limiter=limiter)
         found = dst in out
         debug(f"[VERIFY] {src} → {dst} | found={found} | out_count={len(out)}")
         if not found:
@@ -255,6 +267,9 @@ async def bidirectional_bfs(start, target, visualize=False, max_depth=6):
     connector = aiohttp.TCPConnector(limit=MAX_CONCURRENCY)
     timeout = aiohttp.ClientTimeout(total=30)
     async with aiohttp.ClientSession(headers=HEADERS, connector=connector, timeout=timeout) as session:
+        # One limiter per event loop / search avoids sharing an asyncio.Lock
+        # across separate asyncio.run() calls.
+        limiter = RateLimiter(MAX_RPS)
         depth = 0
         while front_start and front_target and depth < max_depth:
             depth += 1
@@ -264,7 +279,7 @@ async def bidirectional_bfs(start, target, visualize=False, max_depth=6):
 
             # -------- Expand from start side
             new_front = {}
-            tasks = [asyncio.create_task(fetch_visible_links(session, n)) for n in front_start]
+            tasks = [asyncio.create_task(fetch_visible_links(session, n, limiter=limiter)) for n in front_start]
             results = await asyncio.gather(*tasks)
 
             for node, links in zip(front_start, results):
@@ -284,7 +299,7 @@ async def bidirectional_bfs(start, target, visualize=False, max_depth=6):
                             path1 = new_path
                             path2 = front_target[link]
                             full = path1 + path2[::-1][1:]
-                            if await verify_path(session, full):
+                            if await verify_path(session, full, limiter=limiter):
                                 if visualize:
                                     pos = nx.spring_layout(G, pos=pos, fixed=list(pos.keys()), k=0.8)
                                     visualize_graph(G, link, target, pos)
@@ -301,7 +316,7 @@ async def bidirectional_bfs(start, target, visualize=False, max_depth=6):
 
             # -------- Expand from target side
             new_front = {}
-            tasks = [asyncio.create_task(fetch_visible_links(session, n)) for n in front_target]
+            tasks = [asyncio.create_task(fetch_visible_links(session, n, limiter=limiter)) for n in front_target]
             results = await asyncio.gather(*tasks)
 
             for node, links in zip(front_target, results):
@@ -320,7 +335,7 @@ async def bidirectional_bfs(start, target, visualize=False, max_depth=6):
                             path1 = front_start[link]
                             path2 = new_path
                             full = path1 + path2[::-1][1:]
-                            if await verify_path(session, full):
+                            if await verify_path(session, full, limiter=limiter):
                                 if visualize:
                                     pos = nx.spring_layout(G, pos=pos, fixed=list(pos.keys()), k=0.8)
                                     visualize_graph(G, link, target, pos)
@@ -420,15 +435,23 @@ def visualize_search_path(forward_parents, backward_parents, meeting_node, start
 
 if __name__ == "__main__":
     import sys
-    if len(sys.argv) < 3:
-        print("Usage: ./wikibench_pathfinder_async.py <start_title> <target_title> [max_depth]")
-        sys.exit(1)
+    import argparse
 
-    start = sys.argv[1].replace(" ", "_")
-    target = sys.argv[2].replace(" ", "_")
-    max_depth = int(sys.argv[3]) if len(sys.argv) > 3 else 6
+    parser = argparse.ArgumentParser(
+        description="Find the shortest visible hyperlink path between two Wikipedia articles."
+    )
+    parser.add_argument("start", help="Start article title")
+    parser.add_argument("target", help="Target article title")
+    parser.add_argument("max_depth", nargs="?", type=int, default=None,
+                        help="Maximum BFS depth per side (default: WIKIBENCH_MAX_DEPTH or 6)")
+    parser.add_argument("--viz", action="store_true", help="Show live graph visualization")
+    args = parser.parse_args()
 
-    visualize = os.getenv("WIKIBENCH_VIZ", "0") == "1"
+    start = args.start.replace(" ", "_")
+    target = args.target.replace(" ", "_")
+    max_depth = args.max_depth if args.max_depth is not None else int(os.getenv("WIKIBENCH_MAX_DEPTH", "6"))
+
+    visualize = args.viz or os.getenv("WIKIBENCH_VIZ", "0") == "1"
 
     print(f"[INFO] Searching path from '{start}' to '{target}' (max depth {max_depth})")
     print(f"[INFO] Viz={'ON' if visualize else 'OFF'} | MAX_RPS={MAX_RPS} | CONC={MAX_CONCURRENCY}")

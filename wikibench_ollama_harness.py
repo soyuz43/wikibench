@@ -23,6 +23,7 @@ Notes:
 
 import os
 import re
+import sys
 import json
 import time
 import argparse
@@ -38,6 +39,13 @@ from dotenv import load_dotenv
 
 # Local imports
 from wikibench_pathfinder_async import bidirectional_bfs
+from wikibench_backends import (
+    PROVIDER_CHOICES,
+    LLMBackend,
+    BackendError,
+    available_providers,
+    get_backend,
+)
 # We call the extractor as a subprocess to avoid import/CLI mismatch.
 # (We still import the symbol name so users see the dependency,
 #  but we will not call it directly.)
@@ -47,8 +55,14 @@ from extract_text_with_links import main as _extract_links_marker  # noqa: F401
 # Init
 # ---------------------------------------------------------------------------
 
-load_dotenv()
 SCRIPT_DIR = Path(__file__).resolve().parent
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+load_dotenv(SCRIPT_DIR / ".env")
 
 def _env_flag(name: str, default: bool = False) -> bool:
     """
@@ -167,15 +181,21 @@ def get_article_html(title: str) -> str:
     Returns raw string (already simplified with <link title="...">...).
     """
     title_arg = title.replace("_", " ")
+    extractor = str(SCRIPT_DIR / "extract_text_with_links.py")
     candidates = [
-        [str(SCRIPT_DIR / "extract_text_with_links.py"), title_arg],
-        ["python3", str(SCRIPT_DIR / "extract_text_with_links.py"), title_arg],
-        ["python", str(SCRIPT_DIR / "extract_text_with_links.py"), title_arg],
+        [sys.executable, extractor, title_arg],
+        ["python3", extractor, title_arg],
+        ["python", extractor, title_arg],
+        [extractor, title_arg],
     ]
     for cmd in candidates:
         try:
             debug(f"Trying extractor: {' '.join(cmd)}")
-            proc = subprocess.run(cmd, capture_output=True, check=True)
+            proc_env = os.environ.copy()
+            proc_env["PYTHONIOENCODING"] = "utf-8"
+            proc = subprocess.run(
+                cmd, capture_output=True, check=True, cwd=str(SCRIPT_DIR), env=proc_env
+            )
             out = proc.stdout.decode("utf-8", errors="ignore")
             # Extract only the mw-parser-output block if present (keeps noise down)
             m = re.search(r'(<div class="mw-content-ltr mw-parser-output".*?</div>)', out, re.DOTALL)
@@ -546,7 +566,9 @@ def run_navigation(model: str,
                    target_title: str,
                    max_steps: int,
                    max_retries: int,
-                   prompt_template: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+                   prompt_template: Dict[str, Any],
+                   generate_fn=None,
+                   provider: str = "ollama") -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """
     Executes step-by-step navigation until success/stop/failure/max_steps.
     Returns (trace_dict, summary_dict).
@@ -556,8 +578,15 @@ def run_navigation(model: str,
     visited: List[str] = [current]
     visited_norm = {title_key_for_compare(current)}
 
-    info(f"Running {model} on: {current} → {target}")
+    if generate_fn is None:
+        generate_fn = lambda p: run_ollama_prompt(model, p)
 
+    info(f"Running {provider}:{model} on: {current} → {target}")
+
+    run_start = time.time()
+    total_attempts = 0
+    invalid_selections = 0
+    valid_selections = 0
     trace: List[Dict[str, Any]] = []
     status = "failed"
     reached_target = False
@@ -579,8 +608,9 @@ def run_navigation(model: str,
 
         while attempt <= max_retries:
             attempt += 1
+            total_attempts += 1
             # debug(f"\n=== Prompt for step {step}, attempt {attempt} ===\n{prompt}")
-            raw = run_ollama_prompt(model, prompt)
+            raw = generate_fn(prompt)
             debug(f"\n=== Raw model output ===\n{raw}")
 
             raw_history.append(raw)
@@ -595,17 +625,21 @@ def run_navigation(model: str,
             if not choice_key:
                 # could_not_parse, target_not_in_available_links, etc.
                 invalid_reason = reason
+                invalid_selections += 1
             else:
                 # Must be a genuine link on this page
                 if choice_key not in available_norm:
                     invalid_reason = "not_in_available_links"
+                    invalid_selections += 1
                 else:
                     ok, r = validate_not_visited(choice_key, visited_norm)
                     if not ok:
                         invalid_reason = r  # "repeated"
+                        invalid_selections += 1
                     else:
                         choice_key_final = choice_key
                         valid = True
+                        valid_selections += 1
                         break
 
             # Retry with strict feedback
@@ -661,6 +695,7 @@ def run_navigation(model: str,
         status = "max_steps_reached"
 
     summary = {
+        "provider": provider,
         "model": model,
         "start": start_title,
         "target": target_title,
@@ -670,6 +705,11 @@ def run_navigation(model: str,
         "visited": visited,
         "hops": max(0, len(visited) - 1),
         "reached_target": reached_target,
+        "elapsed_sec": round(time.time() - run_start, 3),
+        "total_attempts": total_attempts,
+        "invalid_selections": invalid_selections,
+        "valid_selections": valid_selections,
+        "total_retries": sum(s.get("retries_used", 0) for s in trace),
     }
     return {"trace": trace}, summary
 
@@ -677,10 +717,12 @@ def run_navigation(model: str,
 # Optimal path comparison
 # ---------------------------------------------------------------------------
 
-def compute_optimal_path(start_title: str, target_title: str, max_depth: int = 6) -> Dict[str, Any]:
+def compute_optimal_path(start_title: str, target_title: str, max_depth: Optional[int] = None) -> Dict[str, Any]:
     start = normalize_title(start_title)
     target = normalize_title(target_title)
-    info(f"Computing optimal path for: {start} → {target}")
+    if max_depth is None:
+        max_depth = int(os.getenv("WIKIBENCH_MAX_DEPTH", "6"))
+    info(f"Computing optimal path for: {start} → {target} (max_depth={max_depth})")
     t0 = time.time()
     path, meeting_node, parent_start, parent_target = asyncio.run(
         bidirectional_bfs(start, target, visualize=False, max_depth=max_depth)
@@ -701,11 +743,23 @@ def save_results(model: str,
                  trace: Dict[str, Any],
                  summary: Dict[str, Any],
                  comparison: Optional[Dict[str, Any]],
-                 out_format: str = "json") -> Path:
+                 out_format: str = "json",
+                 provider: str = "ollama",
+                 seed: Optional[int] = None,
+                 run_id: Optional[str] = None) -> Path:
     out_dir = SCRIPT_DIR / "results"
     out_dir.mkdir(parents=True, exist_ok=True)
-    ts = time.strftime("%Y%m%d-%H%M%S")
-    base = f"{ts}_{model.replace(':','_')}_{normalize_title(start)}_to_{normalize_title(target)}"
+    ts = time.strftime("%Y%m%d-%H%M%S") + f"-{int((time.time() % 1) * 1000):03d}"
+
+    def _safe(part: str) -> str:
+        return re.sub(r"[^A-Za-z0-9._-]+", "_", str(part)).strip("_") or "x"
+
+    base = (
+        f"{ts}_{_safe(model)}_{_safe(normalize_title(start))}"
+        f"_to_{_safe(normalize_title(target))}"
+    )
+    if run_id:
+        base = f"{base}_{_safe(run_id)}"
 
     # Prefer a path relative to the repo root (SCRIPT_DIR) if possible
     try:
@@ -717,8 +771,12 @@ def save_results(model: str,
 
     payload: Dict[str, Any] = {
         "meta": {
+            "provider": provider,
+            "model": model,
             "prompt_template_path": prompt_path_str,
             "ollama_host": os.getenv("OLLAMA_HOST", "default"),
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "seed": seed,
         },
         "summary": summary,
         "trace": trace["trace"],
@@ -744,8 +802,16 @@ def save_results(model: str,
 # ---------------------------------------------------------------------------
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run WikiBench benchmark with Ollama")
-    parser.add_argument("--model", help="Ollama model name (e.g., llama3.1:latest)")
+    parser = argparse.ArgumentParser(
+        description="Run a WikiBench navigation episode with a local or hosted LLM"
+    )
+    parser.add_argument(
+        "--provider",
+        choices=PROVIDER_CHOICES,
+        default=os.getenv("WIKIBENCH_PROVIDER", "auto"),
+        help="LLM provider (default: auto-detect from env/availability)",
+    )
+    parser.add_argument("--model", help="Model name (e.g., llama3.1:latest, gpt-4o-mini)")
     parser.add_argument(
         "--pick-model",
         action="store_true",
@@ -760,14 +826,20 @@ def main() -> None:
     parser.add_argument(
         "--max-steps",
         type=int,
-        default=20,
-        help="Maximum navigation steps",
+        default=None,
+        help="Maximum navigation steps (env: WIKIBENCH_MAX_STEPS, default 20)",
     )
     parser.add_argument(
         "--max-retries",
         type=int,
-        default=2,
-        help="Retries per step for invalid output",
+        default=None,
+        help="Retries per step for invalid output (env: WIKIBENCH_MAX_RETRIES, default 2)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Random seed recorded in results (env: WIKIBENCH_SEED)",
     )
     parser.add_argument(
         "--compare",
@@ -784,7 +856,21 @@ def main() -> None:
         default="json",
         help="Results file format",
     )
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Disable all graph visualization output",
+    )
     args = parser.parse_args()
+
+    if args.headless:
+        os.environ["WIKIBENCH_VIZ"] = "0"
+
+    max_steps = args.max_steps if args.max_steps is not None else int(os.getenv("WIKIBENCH_MAX_STEPS", "20"))
+    max_retries = args.max_retries if args.max_retries is not None else int(os.getenv("WIKIBENCH_MAX_RETRIES", "2"))
+    seed = args.seed if args.seed is not None else (
+        int(os.getenv("WIKIBENCH_SEED")) if os.getenv("WIKIBENCH_SEED") else None
+    )
 
     # Model selection
     model = args.model
@@ -794,10 +880,6 @@ def main() -> None:
             error("No model selected.")
             return
         model = chosen
-    if not model:
-        model = "llama3.1:latest"
-        warn(f"--model not provided; using default: {model}")
-
     # Target resolution: CLI flag wins, otherwise fall back to env
     target = args.target or os.getenv("WIKIBENCH_TARGET")
     if not target:
@@ -806,6 +888,16 @@ def main() -> None:
         )
         return
 
+    try:
+        if not model:
+            warn("--model not provided; using provider default")
+        backend: LLMBackend = get_backend(args.provider, model)
+    except BackendError as e:
+        error(str(e))
+        return
+    model = backend.model
+    provider = backend.provider
+
     prompt_path = resolve_prompt_path(args.prompt)
     prompt_template = load_prompt_template(prompt_path)
 
@@ -813,9 +905,11 @@ def main() -> None:
         model=model,
         start_title=args.start,
         target_title=target,
-        max_steps=args.max_steps,
-        max_retries=args.max_retries,
+        max_steps=max_steps,
+        max_retries=max_retries,
         prompt_template=prompt_template,
+        generate_fn=backend.generate,
+        provider=provider,
     )
 
     # Print a concise machine-readable summary for this run
@@ -845,6 +939,8 @@ def main() -> None:
         summary=summary,
         comparison=comparison,
         out_format=args.out_format,
+        provider=provider,
+        seed=seed,
     )
 
 

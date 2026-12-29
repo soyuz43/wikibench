@@ -40,6 +40,10 @@ def error(msg: str):
 # CLI logic
 # ----------------------------------------------------------------------
 def main():
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
     parser = argparse.ArgumentParser(
         description="Extract clean HTML text with <link> tags from a Wikipedia article "
                     "using the shared wikibench_linkextractor module."

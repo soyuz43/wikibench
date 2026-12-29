@@ -1,0 +1,8 @@
+# Example WikiBench task set.
+# Set start to RANDOM to pick a seeded random start (from cache/*.json,
+# WIKIBENCH_START_POOL, or the Wikipedia random API as a fallback).
+tasks:
+  - start: Wiki
+    target: Hypertext
+  - start: Systemic_functional_linguistics
+    target: Adolf_Hitler
