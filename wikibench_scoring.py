@@ -90,11 +90,15 @@ def _compliance(summary: Dict[str, Any], trace: Optional[List[Dict[str, Any]]]) 
     attempts = int(summary.get("total_attempts") or 0)
     invalid = int(summary.get("invalid_selections") or 0)
     if attempts:
-        valid = max(0, attempts - invalid)
+        if summary.get("valid_selections") is not None:
+            valid = int(summary["valid_selections"])
+        else:
+            # Older results lack valid_selections; derive it.
+            valid = max(0, attempts - invalid)
         return valid / attempts, {
             "valid_moves": valid,
             "total_attempts": attempts,
-            "invalid_attempts": invalid,
+            "invalid_attempts": max(0, attempts - valid),
         }
     rate = 1.0 if summary.get("reached_target") else 0.0
     return rate, {"valid_moves": None, "total_attempts": None, "invalid_attempts": None}

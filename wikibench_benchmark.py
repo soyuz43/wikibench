@@ -25,6 +25,8 @@ import csv
 import json
 import os
 import sys
+import tempfile
+from contextlib import contextmanager
 import random
 import re
 import time
@@ -133,8 +135,9 @@ def _load_start_pool() -> List[str]:
     return []
 
 
-def pick_random_start(rng: random.Random, target: str) -> str:
-    pool = _load_start_pool()
+def pick_random_start(rng: random.Random, target: str, pool: Optional[List[str]] = None) -> str:
+    if pool is None:
+        pool = _load_start_pool()
     if pool:
         choices = [t for t in pool if t.lower() != normalize_title(target).lower()]
         if choices:
@@ -180,10 +183,57 @@ def load_optimal_cache() -> Dict[str, Any]:
     return {}
 
 
+def _atomic_write_json(path: Path, data: Any) -> None:
+    """Write JSON atomically via a temp file in the same directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def save_optimal_cache(cache: Dict[str, Any]) -> None:
+    _atomic_write_json(OPTIMAL_CACHE_PATH, cache)
+
+
+@contextmanager
+def _optimal_cache_lock(timeout: float = 60.0):
+    """Cross-process lock file protecting the optimal-path cache read-modify-write."""
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    with open(OPTIMAL_CACHE_PATH, "w", encoding="utf-8") as f:
-        json.dump(cache, f, ensure_ascii=False, indent=2)
+    lock_path = OPTIMAL_CACHE_PATH.with_suffix(".lock")
+    start = time.time()
+    fd = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            if time.time() - start > timeout:
+                raise TimeoutError(
+                    f"Timed out waiting for optimal-path cache lock: {lock_path}"
+                )
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(lock_path)
+        except FileNotFoundError:
+            pass
 
 
 def get_optimal_path(
@@ -199,8 +249,14 @@ def get_optimal_path(
     if not precompute:
         return None
     result = compute_optimal_path(start, target, max_depth=max_depth)
-    cache[key] = result
-    save_optimal_cache(cache)
+    # Merge into the on-disk cache under a lock so parallel batches do not
+    # overwrite each other's entries.
+    with _optimal_cache_lock():
+        disk_cache = load_optimal_cache()
+        disk_cache[key] = result
+        save_optimal_cache(disk_cache)
+        cache.clear()
+        cache.update(disk_cache)
     return result
 
 
@@ -225,12 +281,28 @@ def run_benchmark(
     batch_rows: List[Dict[str, Any]] = []
     run_results: List[Dict[str, Any]] = []
 
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    safe_model = re.sub(r"[^A-Za-z0-9._-]+", "_", backend.model).strip("_") or "model"
+
+    # Resolve RANDOM starts once, from a fixed pool, before any searches run.
+    # Precomputing optimal paths can add pages to the live cache mid-batch, so
+    # snapshotting the pool keeps repeated runs with the same seed stable.
+    start_pool = _load_start_pool()
+    resolved_tasks: List[Dict[str, Any]] = []
     for idx, raw_task in enumerate(tasks, start=1):
         task = dict(raw_task)
         if task["start"].strip().upper() == "RANDOM":
-            task["start"] = pick_random_start(rng, task["target"])
+            task["start"] = pick_random_start(rng, task["target"], pool=start_pool)
             print(f"[INFO] Task {idx}: RANDOM start → {task['start']}")
+        resolved_tasks.append(task)
 
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    resolved_path = RESULTS_DIR / f"tasks_{ts}_{safe_model}.json"
+    with open(resolved_path, "w", encoding="utf-8") as f:
+        json.dump(resolved_tasks, f, ensure_ascii=False, indent=2)
+    print(f"[INFO] Resolved task list saved to {resolved_path}")
+
+    for idx, task in enumerate(resolved_tasks, start=1):
         step_limit = int(task.get("max_steps", max_steps))
         depth_limit = int(task.get("max_depth", max_depth))
 
@@ -278,6 +350,7 @@ def run_benchmark(
             out_format=out_format,
             provider=backend.provider,
             seed=seed,
+            run_id=f"task{idx:04d}",
         )
         run_results.append({"path": str(out_path), "scores": metrics, "task_id": row["task_id"]})
 
@@ -297,12 +370,9 @@ def run_benchmark(
         "runs": batch_rows,
     }
 
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    ts = time.strftime("%Y%m%d-%H%M%S")
-    safe_model = backend.model.replace(":", "_").replace("/", "_")
+    payload["meta"]["resolved_tasks_file"] = str(resolved_path)
     batch_path = RESULTS_DIR / f"batch_{ts}_{safe_model}.json"
-    with open(batch_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
+    _atomic_write_json(batch_path, payload)
     print(f"[INFO] Batch results saved to {batch_path}")
     return payload
 
@@ -313,12 +383,22 @@ def run_benchmark(
 
 def build_leaderboard(results_dir: Path) -> Dict[str, Any]:
     groups: Dict[str, List[Dict[str, Any]]] = {}
-    for p in sorted(results_dir.glob("*.json")):
-        if p.name in ("optimal_paths.json",) or p.name.startswith("batch_"):
+    result_files = sorted(
+        list(results_dir.glob("*.json"))
+        + list(results_dir.glob("*.yaml"))
+        + list(results_dir.glob("*.yml"))
+    )
+    for p in result_files:
+        if p.name in ("optimal_paths.json",) or p.name.startswith("batch_") or p.name.startswith("tasks_"):
             continue
         try:
             with open(p, "r", encoding="utf-8") as f:
-                data = json.load(f)
+                if p.suffix.lower() in (".yaml", ".yml"):
+                    data = yaml.safe_load(f)
+                else:
+                    data = json.load(f)
+            if not isinstance(data, dict):
+                continue
             summary = data.get("summary")
             if not summary:
                 continue
@@ -414,7 +494,7 @@ def main() -> None:
 
     tasks = load_tasks(args.tasks)
 
-    model = args.model or "llama3.1:latest"
+    model = args.model
     try:
         backend = get_backend(args.provider, model)
     except BackendError as e:

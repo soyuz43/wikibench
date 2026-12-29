@@ -156,7 +156,7 @@ class RateLimiter:
 rate_limiter = RateLimiter(MAX_RPS)
 
 
-async def fetch_visible_links(session: aiohttp.ClientSession, title: str):
+async def fetch_visible_links(session: aiohttp.ClientSession, title: str, limiter=None):
     """
     Fetch visible article links using the shared HTML link extractor.
 
@@ -178,7 +178,7 @@ async def fetch_visible_links(session: aiohttp.ClientSession, title: str):
     attempt = 0
     html = None
     while attempt < MAX_RETRIES:
-        await rate_limiter.acquire()
+        await (limiter or rate_limiter).acquire()
         attempt += 1
         try:
             async with session.get(url, allow_redirects=True) as resp:
@@ -215,11 +215,11 @@ async def fetch_visible_links(session: aiohttp.ClientSession, title: str):
     return final_links
 
 
-async def verify_path(session: aiohttp.ClientSession, path: list[str]) -> bool:
+async def verify_path(session: aiohttp.ClientSession, path: list[str], limiter=None) -> bool:
     """Re-verify each hop as a real visible link."""
     debug(f"[VERIFY] Verifying path: {' -> '.join(path)}")
     for src, dst in zip(path, path[1:]):
-        out = await fetch_visible_links(session, src)
+        out = await fetch_visible_links(session, src, limiter=limiter)
         found = dst in out
         debug(f"[VERIFY] {src} → {dst} | found={found} | out_count={len(out)}")
         if not found:
@@ -267,6 +267,9 @@ async def bidirectional_bfs(start, target, visualize=False, max_depth=6):
     connector = aiohttp.TCPConnector(limit=MAX_CONCURRENCY)
     timeout = aiohttp.ClientTimeout(total=30)
     async with aiohttp.ClientSession(headers=HEADERS, connector=connector, timeout=timeout) as session:
+        # One limiter per event loop / search avoids sharing an asyncio.Lock
+        # across separate asyncio.run() calls.
+        limiter = RateLimiter(MAX_RPS)
         depth = 0
         while front_start and front_target and depth < max_depth:
             depth += 1
@@ -276,7 +279,7 @@ async def bidirectional_bfs(start, target, visualize=False, max_depth=6):
 
             # -------- Expand from start side
             new_front = {}
-            tasks = [asyncio.create_task(fetch_visible_links(session, n)) for n in front_start]
+            tasks = [asyncio.create_task(fetch_visible_links(session, n, limiter=limiter)) for n in front_start]
             results = await asyncio.gather(*tasks)
 
             for node, links in zip(front_start, results):
@@ -296,7 +299,7 @@ async def bidirectional_bfs(start, target, visualize=False, max_depth=6):
                             path1 = new_path
                             path2 = front_target[link]
                             full = path1 + path2[::-1][1:]
-                            if await verify_path(session, full):
+                            if await verify_path(session, full, limiter=limiter):
                                 if visualize:
                                     pos = nx.spring_layout(G, pos=pos, fixed=list(pos.keys()), k=0.8)
                                     visualize_graph(G, link, target, pos)
@@ -313,7 +316,7 @@ async def bidirectional_bfs(start, target, visualize=False, max_depth=6):
 
             # -------- Expand from target side
             new_front = {}
-            tasks = [asyncio.create_task(fetch_visible_links(session, n)) for n in front_target]
+            tasks = [asyncio.create_task(fetch_visible_links(session, n, limiter=limiter)) for n in front_target]
             results = await asyncio.gather(*tasks)
 
             for node, links in zip(front_target, results):
@@ -332,7 +335,7 @@ async def bidirectional_bfs(start, target, visualize=False, max_depth=6):
                             path1 = front_start[link]
                             path2 = new_path
                             full = path1 + path2[::-1][1:]
-                            if await verify_path(session, full):
+                            if await verify_path(session, full, limiter=limiter):
                                 if visualize:
                                     pos = nx.spring_layout(G, pos=pos, fixed=list(pos.keys()), k=0.8)
                                     visualize_graph(G, link, target, pos)

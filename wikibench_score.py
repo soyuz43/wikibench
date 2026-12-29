@@ -22,9 +22,13 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import yaml
+from dotenv import load_dotenv
+
 from wikibench_scoring import AXES, aggregate_scores, score_run
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+load_dotenv(SCRIPT_DIR / ".env")
 RESULTS_DIR = SCRIPT_DIR / "results"
 AXIS_LABELS = {
     "completion": "Completion",
@@ -42,8 +46,13 @@ def _iter_result_files(paths: Optional[List[str]], results_dir: Path) -> List[Pa
     if not results_dir.exists():
         return []
     files = []
-    for p in sorted(results_dir.glob("*.json")):
-        if p.name == "optimal_paths.json" or p.name.startswith("batch_"):
+    candidates = (
+        sorted(results_dir.glob("*.json"))
+        + sorted(results_dir.glob("*.yaml"))
+        + sorted(results_dir.glob("*.yml"))
+    )
+    for p in candidates:
+        if p.name == "optimal_paths.json" or p.name.startswith("batch_") or p.name.startswith("tasks_"):
             continue
         files.append(p)
     return files
@@ -120,7 +129,7 @@ def build_report(
                 model = summary.get("model") or meta.get("model") or "unknown"
                 provider = summary.get("provider") or meta.get("provider") or "unknown"
                 key = f"{provider}:{model}"
-                scores = run.get("scores") or score_run(
+                scores = score_run(
                     summary, run.get("optimal") or run.get("comparison"), trace=run.get("trace")
                 )
                 scores["model_key"] = key
@@ -365,7 +374,10 @@ def main() -> None:
 
     report = build_report(args.paths or None, Path(args.results_dir))
     if not report["leaderboard"]:
-        print("No results found to score.")
+        if args.format == "json":
+            print(json.dumps(report, indent=2))
+        else:
+            print("No results found to score.")
         return
 
     if args.format == "json":

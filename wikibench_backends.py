@@ -143,7 +143,7 @@ class OpenAICompatibleBackend(LLMBackend):
 def detect_providers() -> Dict[str, bool]:
     """Return which providers appear to be configured in the current environment."""
     return {
-        "ollama": shutil.which("ollama") is not None or bool(os.getenv("OLLAMA_HOST")),
+        "ollama": shutil.which("ollama") is not None,
         "openai": bool(os.getenv("OPENAI_API_KEY")),
         "groq": bool(os.getenv("GROQ_API_KEY")),
         "openrouter": bool(os.getenv("OPENROUTER_API_KEY")),
@@ -188,8 +188,8 @@ def resolve_provider(provider: Optional[str] = None, model: Optional[str] = None
         if detected.get(name):
             return name
     raise BackendError(
-        "No LLM provider available. Install Ollama, set OPENAI_API_KEY/GROQ_API_KEY, "
-        "or pass --provider."
+        "No LLM provider available. Install Ollama, set OPENAI_API_KEY / "
+        "GROQ_API_KEY / OPENROUTER_API_KEY, or pass --provider."
     )
 
 

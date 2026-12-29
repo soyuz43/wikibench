@@ -586,6 +586,7 @@ def run_navigation(model: str,
     run_start = time.time()
     total_attempts = 0
     invalid_selections = 0
+    valid_selections = 0
     trace: List[Dict[str, Any]] = []
     status = "failed"
     reached_target = False
@@ -629,6 +630,7 @@ def run_navigation(model: str,
                 # Must be a genuine link on this page
                 if choice_key not in available_norm:
                     invalid_reason = "not_in_available_links"
+                    invalid_selections += 1
                 else:
                     ok, r = validate_not_visited(choice_key, visited_norm)
                     if not ok:
@@ -637,6 +639,7 @@ def run_navigation(model: str,
                     else:
                         choice_key_final = choice_key
                         valid = True
+                        valid_selections += 1
                         break
 
             # Retry with strict feedback
@@ -705,6 +708,7 @@ def run_navigation(model: str,
         "elapsed_sec": round(time.time() - run_start, 3),
         "total_attempts": total_attempts,
         "invalid_selections": invalid_selections,
+        "valid_selections": valid_selections,
         "total_retries": sum(s.get("retries_used", 0) for s in trace),
     }
     return {"trace": trace}, summary
@@ -741,11 +745,21 @@ def save_results(model: str,
                  comparison: Optional[Dict[str, Any]],
                  out_format: str = "json",
                  provider: str = "ollama",
-                 seed: Optional[int] = None) -> Path:
+                 seed: Optional[int] = None,
+                 run_id: Optional[str] = None) -> Path:
     out_dir = SCRIPT_DIR / "results"
     out_dir.mkdir(parents=True, exist_ok=True)
-    ts = time.strftime("%Y%m%d-%H%M%S")
-    base = f"{ts}_{model.replace(':','_')}_{normalize_title(start)}_to_{normalize_title(target)}"
+    ts = time.strftime("%Y%m%d-%H%M%S") + f"-{int((time.time() % 1) * 1000):03d}"
+
+    def _safe(part: str) -> str:
+        return re.sub(r"[^A-Za-z0-9._-]+", "_", str(part)).strip("_") or "x"
+
+    base = (
+        f"{ts}_{_safe(model)}_{_safe(normalize_title(start))}"
+        f"_to_{_safe(normalize_title(target))}"
+    )
+    if run_id:
+        base = f"{base}_{_safe(run_id)}"
 
     # Prefer a path relative to the repo root (SCRIPT_DIR) if possible
     try:
