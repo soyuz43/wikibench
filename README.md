@@ -334,7 +334,21 @@ Colors: **blue** = optimal path, **red** = model path, **purple** = shared,
 ./wikibench_webui.py --open        # http://127.0.0.1:8000
 ```
 
-Lists benchmark runs and renders their path webs on demand.
+A local front end for the CLI:
+
+- choose a provider and **searchable model dropdown** (OpenRouter catalogue, local Ollama models, etc.)
+- auto-reads API keys from the environment or from `secrets.local` in the repo root
+  (supports `export KEY=value` and `KEY=value` lines)
+- **Random** start-article button, or paste a Wikipedia URL / type a title for start and target
+- configure max steps/retries, BFS depth, seed, and optional optimal-path comparison
+- run an episode, view scores, and open the interactive path visualization
+- browse recorded runs and the leaderboard
+
+Example `secrets.local`:
+
+```bash
+export OPENROUTER_API_KEY=sk-or-...
+```
 
 ### 8. Docker
 
