@@ -52,15 +52,100 @@ Capabilities:
 
 ---
 
+### `wikibench_backends.py`
+
+Unified LLM provider layer used by the harness and benchmark runner:
+
+* **Ollama** (local, default when available)
+* **OpenAI** (`$OPENAI_API_KEY`)
+* **Groq** (`$GROQ_API_KEY`)
+* **OpenRouter** (`$OPENROUTER_API_KEY`) — benchmark any OpenRouter model with your own key
+* **Generic OpenAI-compatible** endpoints (`$WIKIBENCH_API_KEY`, `$WIKIBENCH_BASE_URL`)
+
+Select with `--provider` or `$WIKIBENCH_PROVIDER`. Model names can also use
+prefixes such as `openai:gpt-4o-mini`, `groq:llama-3.3-70b-versatile`, or
+`openrouter:meta-llama/llama-3.3-70b-instruct`.
+
+---
+
+### `wikibench_scoring.py`
+
+Computes multi-axis navigation scores (each 0–100):
+
+| Axis | Meaning |
+|---|---|
+| **Completion** | Whether the target was reached |
+| **HopEff** | `optimal_hops / model_hops` on successful runs |
+| **Precision** | Fraction of visited nodes that lie on the optimal path |
+| **Coverage** | Fraction of optimal intermediate nodes the model visited |
+| **Progress** | Average per-hop progress toward the target along the optimal path |
+| **Compliance** | Fraction of model attempts that produced a valid move (penalizes retries/hallucinations) |
+
+`Overall` is a weighted average of the axes. Weights can be tuned with
+`WIKIBENCH_SCORE_WEIGHTS="completion=0.3,hop_efficiency=0.25,..."`.
+Legacy flat metrics (`efficiency`, `percent_optimal`, `excess_hops`, etc.) are
+also retained.
+
+### `wikibench_score.py`
+
+Standalone scorecard CLI for scoring existing result files:
+
+```bash
+./wikibench_score.py                 # human-readable summary + machine-readable JSON
+./wikibench_score.py --per-run       # plus per-run breakdown (e.g. took 4 hops vs optimal 3)
+./wikibench_score.py --format human  # human-readable summary only
+./wikibench_score.py --format json   # machine-readable JSON only
+./wikibench_score.py --format table  # compact comparison table
+./wikibench_score.py --format markdown > SCORECARD.md
+```
+
+The default human-readable output spells out what each axis means, for example:
+
+```
+Model: openrouter:openai/gpt-4o-mini
+  Success: 1 of 1 runs reached the target (100%)
+  Overall score: 82.4 / 100
+  Hops: model averaged 4.0, optimal path is 3.0 (+1.0 extra on successes)
+  Hop efficiency: 75.0% of optimal on successful runs
+  On optimal path: 80.0% of the pages visited were on the optimal path
+  Optimal path covered: 100.0% of required intermediate pages were visited
+  Progress: 50.0% average progress toward target per hop
+  Valid choices: 66.7% of attempts were valid moves
+
+  Run: Wiki -> Hypertext
+    Success: YES (status: success)
+    Hops: took 4, optimal is 3 (+1 extra hop); efficiency 75.0%
+    On optimal path: 4 of 5 visited pages were on the optimal path (80.0%)
+    Optimal path covered: 2 of 2 required intermediate pages visited (100.0%)
+    Valid choices: 4 of 6 attempts were valid moves (66.7%)
+```
+
+---
+
+### `wikibench_benchmark.py`
+
+Batch runner and leaderboard aggregator. Accepts CSV/YAML/JSON task files with
+`start,target` pairs (including `start=RANDOM`), precomputes/caches optimal
+paths, runs each task, and writes per-run + aggregate results.
+
+---
+
 ## Project Layout
 
 ```
 wikibench/
-├── cache/                      # Cached pages and visualizations
-├── extract_text_with_links.py  # Wikipedia text/link extraction utility
-├── prompt.yml                  # Configuration or LLM prompt template
-├── wikibench_admin.py          # Administrative CLI
-└── wikibench_pathfinder_async.py # Ground-truth pathfinding and visualization logic
+├── cache/                         # Cached pages and visualizations
+├── results/                       # Per-run, batch, and optimal-path results
+├── tasks/                         # Example batch task files
+├── prompts/prompt.yml             # LLM prompt template
+├── extract_text_with_links.py     # Wikipedia text/link extraction CLI
+├── wikibench_linkextractor.py     # Shared HTML parsing/extraction logic
+├── wikibench_pathfinder_async.py  # Ground-truth pathfinding and visualization
+├── wikibench_backends.py          # LLM provider abstraction
+├── wikibench_scoring.py           # Path-deviation metrics
+├── wikibench_benchmark.py         # Batch runner + leaderboard
+├── wikibench_ollama_harness.py    # Single-episode navigation harness
+└── wikibench_admin.py             # Administrative CLI
 ```
 
 ---
@@ -73,7 +158,12 @@ wikibench/
 * Dependencies: `aiohttp`, `beautifulsoup4`, `python-dotenv`
 
 ```bash
-pip install aiohttp beautifulsoup4 python-dotenv
+python -m venv .venv
+# Linux/macOS:
+source .venv/bin/activate
+# Windows:
+.venv\Scripts\activate
+pip install -r requirements.txt
 ```
 
 ### Setup
@@ -157,6 +247,69 @@ Prompts to remove both cached data and visualization directories.
 ./wikibench_admin.py shell
 ```
 
+---
+
+### 4. Use a hosted provider
+
+```bash
+# OpenAI
+OPENAI_API_KEY=sk-... ./wikibench_ollama_harness.py \
+  --provider openai --model gpt-4o-mini --start Wiki --target Hypertext
+
+# Groq
+GROQ_API_KEY=gsk_... ./wikibench_ollama_harness.py \
+  --provider groq --model llama-3.3-70b-versatile --start Wiki --target Hypertext
+
+# OpenRouter (any model from https://openrouter.ai/models)
+OPENROUTER_API_KEY=sk-or-... ./wikibench_ollama_harness.py \
+  --provider openrouter --model meta-llama/llama-3.3-70b-instruct \
+  --start Wiki --target Hypertext
+
+# Discover available OpenRouter model IDs
+OPENROUTER_API_KEY=sk-or-... ./wikibench_benchmark.py --list-openrouter-models
+
+# Or use the provider prefix shorthand
+./wikibench_ollama_harness.py --model openai:gpt-4o-mini --start Wiki --target Hypertext
+./wikibench_ollama_harness.py --model openrouter:openai/gpt-4o-mini --start Wiki --target Hypertext
+```
+
+OpenRouter users only need their own `OPENROUTER_API_KEY`; optionally set
+`OPENROUTER_SITE_URL` (sent as `HTTP-Referer`) and `OPENROUTER_APP_NAME`
+(sent as `X-Title`).
+
+---
+
+### 5. Run a batch benchmark and build a leaderboard
+
+```bash
+# Run all tasks in tasks/example.yaml, caching optimal paths
+./wikibench_benchmark.py --tasks tasks/example.yaml \
+  --model llama3.2:3b --seed 42 --precompute-optimal
+
+# Aggregate existing results into a leaderboard
+./wikibench_benchmark.py --leaderboard --leaderboard-md LEADERBOARD.md
+
+# Or print a multi-axis scorecard table
+./wikibench_score.py --per-run
+```
+
+Task files may be CSV (`start,target`) or YAML/JSON (`tasks: [...]`). Use
+`start=RANDOM` with `--seed` for reproducible random starts (from cached page
+titles or `$WIKIBENCH_START_POOL`).
+
+---
+
+### 6. Docker
+
+```bash
+docker build -t wikibench .
+docker run --rm -it wikibench wikibench_ollama_harness.py --help
+```
+
+Ollama is not bundled in the image; point the container at the host with
+`--add-host=host.docker.internal:host-gateway -e OLLAMA_HOST=http://host.docker.internal:11434`
+and mount the Ollama binary if you want local models.
+
 Preloaded utilities:
 
 ```python
@@ -197,10 +350,11 @@ This structure allows comparative scoring of models on **goal-directed reasoning
 
 ## Roadmap
 
-* [ ] Implement scoring functions for LLM path deviation metrics.
-* [ ] Integrate evaluation API for model interaction episodes.
-* [ ] Add support for configurable endpoints and multiple benchmarks.
-* [ ] Introduce leaderboard visualization and run aggregation tools.
+* [x] Implement scoring functions for LLM path deviation metrics (`wikibench_scoring.py`).
+* [x] Integrate evaluation API for model interaction episodes (provider layer + harness).
+* [x] Add support for configurable endpoints and multiple benchmarks (`wikibench_benchmark.py`).
+* [x] Introduce leaderboard visualization and run aggregation tools (`--leaderboard`).
+* [ ] Optional web UI for configuring and launching runs.
 
 ---
 

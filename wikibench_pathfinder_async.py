@@ -13,6 +13,7 @@ Efficient Wikipedia link pathfinder with:
 """
 
 import os
+import sys
 import json
 import time
 import asyncio
@@ -26,9 +27,16 @@ from dotenv import load_dotenv
 from wikibench_linkextractor import extract_link_titles
 
 # Load environment variables from .env file if present
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 load_dotenv()
 
-CACHE_DIR = "./cache"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+CACHE_DIR = os.path.join(SCRIPT_DIR, "cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 
 # ----------------------------------------------------------------------
@@ -61,7 +69,11 @@ HEADERS = {
 
 # Politeness / concurrency (defaults: ~6 rps; 8 concurrent connections)
 MAX_RPS = float(os.getenv("WIKIBENCH_MAX_RPS", "6"))
-MAX_CONCURRENCY = int(os.getenv("WIKIBENCH_MAX_CONCURRENCY", "8"))
+MAX_CONCURRENCY = int(
+    os.getenv("WIKIBENCH_MAX_CONCURRENCY")
+    or os.getenv("WIKIBENCH_CONCURRENCY")
+    or "8"
+)
 MAX_RETRIES = 5
 
 # ------------------------------------------------------
@@ -420,15 +432,23 @@ def visualize_search_path(forward_parents, backward_parents, meeting_node, start
 
 if __name__ == "__main__":
     import sys
-    if len(sys.argv) < 3:
-        print("Usage: ./wikibench_pathfinder_async.py <start_title> <target_title> [max_depth]")
-        sys.exit(1)
+    import argparse
 
-    start = sys.argv[1].replace(" ", "_")
-    target = sys.argv[2].replace(" ", "_")
-    max_depth = int(sys.argv[3]) if len(sys.argv) > 3 else 6
+    parser = argparse.ArgumentParser(
+        description="Find the shortest visible hyperlink path between two Wikipedia articles."
+    )
+    parser.add_argument("start", help="Start article title")
+    parser.add_argument("target", help="Target article title")
+    parser.add_argument("max_depth", nargs="?", type=int, default=None,
+                        help="Maximum BFS depth per side (default: WIKIBENCH_MAX_DEPTH or 6)")
+    parser.add_argument("--viz", action="store_true", help="Show live graph visualization")
+    args = parser.parse_args()
 
-    visualize = os.getenv("WIKIBENCH_VIZ", "0") == "1"
+    start = args.start.replace(" ", "_")
+    target = args.target.replace(" ", "_")
+    max_depth = args.max_depth if args.max_depth is not None else int(os.getenv("WIKIBENCH_MAX_DEPTH", "6"))
+
+    visualize = args.viz or os.getenv("WIKIBENCH_VIZ", "0") == "1"
 
     print(f"[INFO] Searching path from '{start}' to '{target}' (max depth {max_depth})")
     print(f"[INFO] Viz={'ON' if visualize else 'OFF'} | MAX_RPS={MAX_RPS} | CONC={MAX_CONCURRENCY}")
