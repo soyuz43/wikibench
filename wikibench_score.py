@@ -58,6 +58,14 @@ def _iter_result_files(paths: Optional[List[str]], results_dir: Path) -> List[Pa
     return files
 
 
+def _load_result_file(path: Path) -> Any:
+    """Load a result file, supporting both JSON and YAML run files."""
+    with open(path, "r", encoding="utf-8") as f:
+        if path.suffix.lower() in (".yaml", ".yml"):
+            return yaml.safe_load(f)
+        return json.load(f)
+
+
 def _scores_from_payload(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Extract score rows from a single-run or batch result payload."""
     # Batch results: {"runs": [{"summary":..., "optimal":..., ...}]}
@@ -87,7 +95,9 @@ def collect_scores(paths: Optional[List[str]], results_dir: Path) -> List[Dict[s
             continue
         try:
             with open(p, "r", encoding="utf-8") as f:
-                data = json.load(f)
+                data = _load_result_file(p)
+            if not isinstance(data, dict):
+                continue
         except Exception as e:
             print(f"[WARN] Could not read {p}: {e}", file=sys.stderr)
             continue
@@ -115,7 +125,9 @@ def build_report(
             continue
         try:
             with open(p, "r", encoding="utf-8") as f:
-                data = json.load(f)
+                data = _load_result_file(p)
+            if not isinstance(data, dict):
+                continue
         except Exception as e:
             print(f"[WARN] Could not read {p}: {e}", file=sys.stderr)
             continue

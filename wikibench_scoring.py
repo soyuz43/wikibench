@@ -93,8 +93,14 @@ def _compliance(summary: Dict[str, Any], trace: Optional[List[Dict[str, Any]]]) 
         if summary.get("valid_selections") is not None:
             valid = int(summary["valid_selections"])
         else:
-            # Older results lack valid_selections; derive it.
-            valid = max(0, attempts - invalid)
+            # Older result files lack valid_selections. Derive the real count of
+            # accepted moves from the visited path instead of attempts-invalid:
+            # a STOP consumes an attempt but is not a valid move.
+            visited = summary.get("visited") or []
+            valid = max(0, len(visited) - 1)
+            if summary.get("hops") is not None:
+                valid = int(summary["hops"])
+            valid = min(valid, attempts)
         return valid / attempts, {
             "valid_moves": valid,
             "total_attempts": attempts,

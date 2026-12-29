@@ -26,6 +26,7 @@ import json
 import os
 import sys
 import tempfile
+import uuid
 from contextlib import contextmanager
 import random
 import re
@@ -207,33 +208,69 @@ def save_optimal_cache(cache: Dict[str, Any]) -> None:
 
 @contextmanager
 def _optimal_cache_lock(timeout: float = 60.0):
-    """Cross-process lock file protecting the optimal-path cache read-modify-write."""
+    """
+    Cross-process lock protecting the optimal-path cache read-modify-write.
+
+    Uses an OS-level advisory lock (fcntl on POSIX, msvcrt on Windows) so the
+    lock is released automatically when the holding process exits or is killed.
+    A plain "create the lock file exclusively" scheme would leave a stale lock
+    behind after a crash and block every later run until it was deleted.
+    """
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     lock_path = OPTIMAL_CACHE_PATH.with_suffix(".lock")
-    start = time.time()
-    fd = None
-    while True:
-        try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError:
-            if time.time() - start > timeout:
-                raise TimeoutError(
-                    f"Timed out waiting for optimal-path cache lock: {lock_path}"
-                )
-            time.sleep(0.05)
+    deadline = time.time() + timeout
+
+    handle = open(lock_path, "a+b")
     try:
-        yield
-    finally:
-        if fd is not None:
+        # Ensure at least one byte exists so msvcrt.locking can lock a region.
+        if handle.seek(0, os.SEEK_END) == 0:
+            handle.write(b"0")
+            handle.flush()
+
+        if os.name == "nt":
+            import msvcrt
+
+            while True:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise TimeoutError(
+                            f"Timed out waiting for optimal-path cache lock: {lock_path}"
+                        )
+                    time.sleep(0.05)
             try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            os.unlink(lock_path)
-        except FileNotFoundError:
-            pass
+                yield
+            finally:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
+
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise TimeoutError(
+                            f"Timed out waiting for optimal-path cache lock: {lock_path}"
+                        )
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+    finally:
+        handle.close()
 
 
 def get_optimal_path(
@@ -283,6 +320,9 @@ def run_benchmark(
 
     ts = time.strftime("%Y%m%d-%H%M%S")
     safe_model = re.sub(r"[^A-Za-z0-9._-]+", "_", backend.model).strip("_") or "model"
+    # Unique per-batch id so concurrent batches never overwrite each other's
+    # task list or report file.
+    batch_id = f"{ts}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
     # Resolve RANDOM starts once, from a fixed pool, before any searches run.
     # Precomputing optimal paths can add pages to the live cache mid-batch, so
@@ -297,7 +337,7 @@ def run_benchmark(
         resolved_tasks.append(task)
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    resolved_path = RESULTS_DIR / f"tasks_{ts}_{safe_model}.json"
+    resolved_path = RESULTS_DIR / f"tasks_{batch_id}_{safe_model}.json"
     with open(resolved_path, "w", encoding="utf-8") as f:
         json.dump(resolved_tasks, f, ensure_ascii=False, indent=2)
     print(f"[INFO] Resolved task list saved to {resolved_path}")
@@ -371,8 +411,14 @@ def run_benchmark(
     }
 
     payload["meta"]["resolved_tasks_file"] = str(resolved_path)
-    batch_path = RESULTS_DIR / f"batch_{ts}_{safe_model}.json"
-    _atomic_write_json(batch_path, payload)
+    payload["meta"]["batch_id"] = batch_id
+    if out_format == "yaml":
+        batch_path = RESULTS_DIR / f"batch_{batch_id}_{safe_model}.yaml"
+        with open(batch_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(payload, f, sort_keys=False, allow_unicode=True)
+    else:
+        batch_path = RESULTS_DIR / f"batch_{batch_id}_{safe_model}.json"
+        _atomic_write_json(batch_path, payload)
     print(f"[INFO] Batch results saved to {batch_path}")
     return payload
 
