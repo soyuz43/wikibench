@@ -33,6 +33,7 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import webbrowser
@@ -298,7 +299,21 @@ def models_for_provider(provider: str, refresh: bool = False) -> Dict[str, Any]:
     return result
 
 
+MAX_BFS_DEPTH = 10
+DEFAULT_BFS_DEPTH = 6
+
 _OPTIMAL_CACHE: Dict[tuple, Dict[str, Any]] = {}
+_OPTIMAL_LOCK = threading.Lock()
+_OPTIMAL_INFLIGHT: Dict[tuple, Dict[str, Any]] = {}
+
+
+def clamp_max_depth(value: Any) -> int:
+    """Apply the same BFS depth bounds everywhere (API preview, run, cache key)."""
+    try:
+        depth = int(value)
+    except (TypeError, ValueError):
+        depth = DEFAULT_BFS_DEPTH
+    return max(1, min(MAX_BFS_DEPTH, depth))
 
 
 def budget_steps(optimal_hops: int) -> int:
@@ -307,17 +322,55 @@ def budget_steps(optimal_hops: int) -> int:
 
 
 def optimal_for(start: str, target: str, max_depth: int) -> Dict[str, Any]:
-    """Compute (and cache) the optimal path between two normalized Wikipedia titles."""
-    key = (start, target, int(max_depth))
-    cached = _OPTIMAL_CACHE.get(key)
-    if cached is not None:
-        return dict(cached)
-    result = compute_optimal_path(start, target, max_depth=max_depth)
-    result = dict(result)
-    result["start"] = start
-    result["target"] = target
-    _OPTIMAL_CACHE[key] = result
-    return dict(result)
+    """Compute (and cache) the optimal path between two normalized Wikipedia titles.
+
+    Concurrent callers for the same key share one running search.  Only
+    successful results are cached: transient Wikipedia failures (or a search
+    stopped by its work limit) must not poison previews and runs until restart.
+    """
+    max_depth = clamp_max_depth(max_depth)
+    key = (start, target, max_depth)
+    with _OPTIMAL_LOCK:
+        cached = _OPTIMAL_CACHE.get(key)
+        if cached is not None:
+            return dict(cached)
+        entry = _OPTIMAL_INFLIGHT.get(key)
+        if entry is None:
+            entry = {
+                "event": threading.Event(),
+                "result": None,
+                "error": None,
+            }
+            _OPTIMAL_INFLIGHT[key] = entry
+            leader = True
+        else:
+            leader = False
+
+    if not leader:
+        entry["event"].wait()
+        if entry["error"] is not None:
+            raise entry["error"]
+        return dict(entry["result"])
+
+    try:
+        result = compute_optimal_path(start, target, max_depth=max_depth)
+        result = dict(result)
+        result["start"] = start
+        result["target"] = target
+        entry["result"] = result
+        # Only a genuine found path is deterministic enough to keep forever.
+        # Failed/incomplete searches are retried on the next request.
+        if result.get("hops") is not None:
+            with _OPTIMAL_LOCK:
+                _OPTIMAL_CACHE[key] = result
+        return dict(result)
+    except Exception as e:
+        entry["error"] = e
+        raise
+    finally:
+        with _OPTIMAL_LOCK:
+            _OPTIMAL_INFLIGHT.pop(key, None)
+        entry["event"].set()
 
 
 def run_episode(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -333,7 +386,9 @@ def run_episode(payload: Dict[str, Any]) -> Dict[str, Any]:
     max_retries_raw = payload.get("max_retries")
     max_retries = int(2 if max_retries_raw in (None, "") else max_retries_raw)
     max_depth_raw = payload.get("max_depth")
-    max_depth = int(6 if max_depth_raw in (None, "") else max_depth_raw)
+    max_depth = clamp_max_depth(
+        DEFAULT_BFS_DEPTH if max_depth_raw in (None, "") else max_depth_raw
+    )
     seed_raw = payload.get("seed")
     seed = int(seed_raw) if seed_raw not in (None, "") else None
 
@@ -543,7 +598,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
             <div><label>Max retries</label><input id="max-retries" type="number" value="2" min="0" /></div>
           </div>
           <div class="row">
-            <div><label>Max BFS depth</label><input id="max-depth" type="number" value="6" min="1" /></div>
+            <div><label>Max BFS depth</label><input id="max-depth" type="number" value="6" min="1" max="10" /></div>
             <div><label>Seed (optional)</label><input id="seed" type="number" placeholder="none" /></div>
           </div>
           <div class="hint">The optimal path is computed automatically (cached) and enables full scoring.</div>
@@ -710,10 +765,15 @@ providerEl.addEventListener('change', function () {
 // ---- Optimal path / minimum max steps ------------------------------------
 let optimalSeq = 0;
 let maxStepsEdited = false;
+function clampMaxDepth(value) {
+  const n = parseInt(value || '6', 10);
+  if (!isFinite(n)) return 6;
+  return Math.max(1, Math.min(10, n));
+}
 function refreshOptimal() {
   const start = document.getElementById('start').value.trim();
   const target = document.getElementById('target').value.trim();
-  const maxDepth = parseInt(document.getElementById('max-depth').value || '6', 10);
+  const maxDepth = clampMaxDepth(document.getElementById('max-depth').value);
   const stepsEl = document.getElementById('max-steps');
   const hint = document.getElementById('steps-hint');
   const reqId = ++optimalSeq;
@@ -728,12 +788,15 @@ function refreshOptimal() {
   const url = '/api/optimal?start=' + encodeURIComponent(start) +
               '&target=' + encodeURIComponent(target) +
               '&max_depth=' + encodeURIComponent(maxDepth);
-  return fetch(url).then(function (r) {
+  return fetch(url, {
+    headers: {'X-WikiBench-Token': RUN_TOKEN}
+  }).then(function (r) {
     return r.json().then(function (d) { return {ok: r.ok, data: d}; });
   }).then(function (res) {
     if (reqId !== optimalSeq) return null;
     if (!res.ok || res.data.error) {
       stepsEl.min = 1;
+      if (!maxStepsEdited) stepsEl.value = 20;
       hint.textContent = 'Could not compute optimal path: ' + (res.data.error || 'unknown error');
       hint.style.color = 'var(--red)';
       return null;
@@ -741,6 +804,7 @@ function refreshOptimal() {
     const data = res.data;
     if (data.optimal_hops == null) {
       stepsEl.min = 1;
+      if (!maxStepsEdited) stepsEl.value = 20;
       hint.textContent = 'No path found within BFS depth ' + maxDepth +
         ' — no minimum enforced (raise Max BFS depth to compute one).';
       hint.style.color = 'var(--muted)';
@@ -763,6 +827,7 @@ function refreshOptimal() {
   }).catch(function (e) {
     if (reqId !== optimalSeq) return null;
     stepsEl.min = 1;
+    if (!maxStepsEdited) stepsEl.value = 20;
     hint.textContent = 'Could not compute optimal path: ' + (e.message || e);
     hint.style.color = 'var(--red)';
     return null;
@@ -799,28 +864,45 @@ const runBtn = document.getElementById('run-btn');
 runBtn.addEventListener('click', function () {
   const errEl = document.getElementById('run-error');
   errEl.textContent = '';
-  if (!document.getElementById('start').value.trim() || !document.getElementById('target').value.trim()) {
+  const start = document.getElementById('start').value.trim();
+  const target = document.getElementById('target').value.trim();
+  if (!start || !target) {
     errEl.textContent = 'Please enter both a start and a target article.';
     return;
   }
+  // Capture every setting before waiting on the optimal-path search so edits
+  // made while that request is in flight cannot change this run.
+  const settings = {
+    provider: providerEl.value,
+    model: modelEl.value.trim(),
+    start: start,
+    target: target,
+    max_retries: parseInt(document.getElementById('max-retries').value || '2', 10),
+    max_depth: clampMaxDepth(document.getElementById('max-depth').value),
+    seed: document.getElementById('seed').value.trim(),
+    stepsEdited: maxStepsEdited,
+    stepsValue: document.getElementById('max-steps').value
+  };
   runBtn.disabled = true;
   runBtn.innerHTML = '<span class="spinner"></span>Computing optimal path...';
   document.getElementById('result-body').innerHTML = '<span class="muted">Working...</span>';
   refreshOptimal().then(function () {
     runBtn.innerHTML = '<span class="spinner"></span>Running episode...';
-    const minSteps = parseInt(document.getElementById('max-steps').min || '1', 10) || 1;
-    const maxStepsEl = document.getElementById('max-steps');
-    if (parseInt(maxStepsEl.value || '0', 10) < minSteps) maxStepsEl.value = minSteps;
     const payload = {
-      provider: providerEl.value,
-      model: modelEl.value.trim(),
-      start: document.getElementById('start').value.trim(),
-      target: document.getElementById('target').value.trim(),
-      max_steps: parseInt(maxStepsEl.value || '20', 10),
-      max_retries: parseInt(document.getElementById('max-retries').value || '2', 10),
-      max_depth: parseInt(document.getElementById('max-depth').value || '6', 10),
-      seed: document.getElementById('seed').value.trim()
+      provider: settings.provider,
+      model: settings.model,
+      start: settings.start,
+      target: settings.target,
+      max_retries: settings.max_retries,
+      max_depth: settings.max_depth,
+      seed: settings.seed
     };
+    if (settings.stepsEdited) {
+      const minSteps = parseInt(document.getElementById('max-steps').min || '1', 10) || 1;
+      let maxSteps = parseInt(settings.stepsValue || '1', 10);
+      if (!isFinite(maxSteps) || maxSteps < minSteps) maxSteps = minSteps;
+      payload.max_steps = maxSteps;
+    }
     fetch('/api/run', {
       method: 'POST',
       headers: {'Content-Type': 'application/json', 'X-WikiBench-Token': RUN_TOKEN},
@@ -1021,15 +1103,16 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/optimal":
+            token = self.headers.get("X-WikiBench-Token") or ""
+            if not token or not secrets.compare_digest(token, _RUN_TOKEN):
+                self._json(403, {"error": "Missing or invalid request token"})
+                return
             start = normalize_wiki_input((query.get("start") or [""])[0])
             target = normalize_wiki_input((query.get("target") or [""])[0])
             if not start or not target:
                 self._json(400, {"error": "start and target are required"})
                 return
-            try:
-                max_depth = max(1, min(10, int((query.get("max_depth") or ["6"])[0])))
-            except ValueError:
-                max_depth = 6
+            max_depth = clamp_max_depth((query.get("max_depth") or [str(DEFAULT_BFS_DEPTH)])[0])
             try:
                 res = optimal_for(start, target, max_depth)
             except Exception as e:

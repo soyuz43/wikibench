@@ -193,23 +193,45 @@ def has_disallowed_ancestor(a_tag) -> bool:
 # Main extraction: <link>label</link>
 # ------------------------------------------------------
 
-def extract_text_with_links(html_snippet: str) -> str:
-    soup = BeautifulSoup(html_snippet, "html.parser")
-    content = soup.find("div", class_="mw-parser-output") or soup
+# Selectors removed from article content before links are extracted. These are
+# shared by the agent-facing renderer and the graph builder so that both see
+# exactly the same set of "clickable" links.
+DROP_SELECTORS = [
+    "table", ".infobox", ".navbox", ".metadata", ".ambox", ".hatnote", ".toc",
+    ".reflist", ".reference", ".mw-editsection", ".thumb", "figure",
+    "style", "script", "noscript", ".shortdescription", ".mw-empty-elt",
+]
 
+
+def _content_root(soup: BeautifulSoup):
+    """Return the article-body element for a page or API fragment."""
+    content = soup.find("div", {"id": "mw-content-text"})
+    if content:
+        content = content.find("div", class_="mw-parser-output") or content
+    else:
+        # Parsoid/API output is a bare <div class="mw-parser-output"> without
+        # the #mw-content-text wrapper.
+        content = soup.find("div", class_="mw-parser-output") or soup
+    return content
+
+
+def _clean_content(content):
+    """Strip non-article furniture from a parsed content element."""
     for c in content.find_all(string=lambda t: isinstance(t, Comment)):
         c.extract()
 
-    drop_selectors = [
-        "table", ".infobox", ".navbox", ".metadata", ".ambox", ".hatnote", ".toc",
-        ".reflist", ".reference", ".mw-editsection", ".thumb", "figure",
-        "style", "script", "noscript", ".shortdescription", ".mw-empty-elt",
-    ]
-    for sel in drop_selectors:
+    for sel in DROP_SELECTORS:
         for el in content.select(sel):
             el.decompose()
 
     remove_sections_by_heading(content)
+    return content
+
+
+def extract_text_with_links(html_snippet: str) -> str:
+    soup = BeautifulSoup(html_snippet, "html.parser")
+    content = _content_root(soup)
+    _clean_content(content)
 
     # Rewrite anchors → <link>
     for a in content.find_all("a"):
@@ -245,39 +267,25 @@ def extract_text_with_links(html_snippet: str) -> str:
 # ------------------------------------------------------
 
 def extract_link_titles(html_page: str) -> list[str]:
-    soup = BeautifulSoup(html_page, "html.parser")
+    """Titles of the links the agent can actually follow from a page.
 
-    content = soup.find("div", {"id": "mw-content-text"})
-    if content:
-        content = content.find("div", class_="mw-parser-output") or content
-    else:
-        # Parsoid/API output is a bare <div class="mw-parser-output"> without
-        # the #mw-content-text wrapper.
-        content = soup.find("div", class_="mw-parser-output") or soup
+    This is the canonical "graph" relation used by the pathfinder. It is
+    derived from the same cleaned article body the agent is shown, so the
+    shortest-path computation and the agent's legal moves agree.
+    """
+    soup = BeautifulSoup(html_page, "html.parser")
+    content = _content_root(soup)
     if not content:
         return []
+    _clean_content(content)
 
     found: set[str] = set()
-    stop = False
 
-    for node in content.descendants:
-        if stop:
-            break
-
-        if getattr(node, "name", None) == "h2":
-            htxt = node.get_text(" ", strip=True)
-            if any(s in htxt for s in STOP_H2_SECTIONS):
-                stop = True
-                continue
-
-        if getattr(node, "name", None) not in ("p", "ul", "ol"):
+    for a in content.find_all("a", href=True):
+        if has_disallowed_ancestor(a):
             continue
-
-        for a in node.find_all("a", href=True):
-            if has_disallowed_ancestor(a):
-                continue
-            title = normalize_wiki_title_preserve_underscore(a["href"])
-            if title:
-                found.add(title)
+        title = normalize_wiki_title_preserve_underscore(a["href"])
+        if title:
+            found.add(title)
 
     return sorted(found)
