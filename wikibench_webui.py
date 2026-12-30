@@ -9,7 +9,8 @@ Features:
   - run a navigation episode with Ollama / OpenRouter / OpenAI / Groq
   - searchable OpenRouter model picker (API key auto-read from env or secrets.local)
   - random Wikipedia start article, or paste a Wikipedia URL/title
-  - optional optimal-path comparison and multi-axis scoring
+  - automatic optimal-path computation + multi-axis scoring
+  - Max steps defaults to 1.5x the optimal hops and can never go below it
   - live leaderboard
 
 API keys are read from the environment. If a `secrets.local` file exists in the
@@ -26,6 +27,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import re
 import secrets
@@ -44,6 +46,7 @@ import yaml
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 RESULTS_DIR = SCRIPT_DIR / "results"
+DEFAULT_TARGET = "Adolf Hitler"
 
 
 def load_secrets_local() -> None:
@@ -295,6 +298,28 @@ def models_for_provider(provider: str, refresh: bool = False) -> Dict[str, Any]:
     return result
 
 
+_OPTIMAL_CACHE: Dict[tuple, Dict[str, Any]] = {}
+
+
+def budget_steps(optimal_hops: int) -> int:
+    """Default max-steps budget: 50% more than the optimal path."""
+    return max(1, int(math.ceil(optimal_hops * 1.5)))
+
+
+def optimal_for(start: str, target: str, max_depth: int) -> Dict[str, Any]:
+    """Compute (and cache) the optimal path between two normalized Wikipedia titles."""
+    key = (start, target, int(max_depth))
+    cached = _OPTIMAL_CACHE.get(key)
+    if cached is not None:
+        return dict(cached)
+    result = compute_optimal_path(start, target, max_depth=max_depth)
+    result = dict(result)
+    result["start"] = start
+    result["target"] = target
+    _OPTIMAL_CACHE[key] = result
+    return dict(result)
+
+
 def run_episode(payload: Dict[str, Any]) -> Dict[str, Any]:
     provider = payload.get("provider") or "auto"
     model = payload.get("model") or None
@@ -304,14 +329,28 @@ def run_episode(payload: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("Both start and target articles are required.")
 
     max_steps_raw = payload.get("max_steps")
-    max_steps = int(20 if max_steps_raw in (None, "") else max_steps_raw)
+    max_steps_given = None if max_steps_raw in (None, "") else int(max_steps_raw)
     max_retries_raw = payload.get("max_retries")
     max_retries = int(2 if max_retries_raw in (None, "") else max_retries_raw)
     max_depth_raw = payload.get("max_depth")
     max_depth = int(6 if max_depth_raw in (None, "") else max_depth_raw)
     seed_raw = payload.get("seed")
     seed = int(seed_raw) if seed_raw not in (None, "") else None
-    compare = bool(payload.get("compare"))
+
+    # The optimal path is always computed first: it gives full multi-axis
+    # scoring AND a hard lower bound on max_steps (the model cannot be
+    # expected to reach the target in fewer hops than a shortest path).
+    optimal = optimal_for(start, target, max_depth)
+    optimal_hops = optimal.get("hops")
+    if optimal_hops is not None:
+        min_steps = max(1, int(optimal_hops))
+        if max_steps_given is None:
+            max_steps = budget_steps(int(optimal_hops))
+        else:
+            # Hard floor: the budget can never be below the optimal hop count.
+            max_steps = max(int(max_steps_given), min_steps)
+    else:
+        max_steps = 20 if max_steps_given is None else max(1, int(max_steps_given))
 
     backend = get_backend(provider, model)
     prompt_path = resolve_prompt_path(None)
@@ -327,7 +366,6 @@ def run_episode(payload: Dict[str, Any]) -> Dict[str, Any]:
         generate_fn=backend.generate,
         provider=backend.provider,
     )
-    optimal = compute_optimal_path(start, target, max_depth=max_depth) if compare else None
     scores = score_run(summary, optimal, trace=trace["trace"])
     out_path = save_results(
         model=backend.model,
@@ -344,6 +382,7 @@ def run_episode(payload: Dict[str, Any]) -> Dict[str, Any]:
         "summary": summary,
         "scores": scores,
         "optimal": optimal,
+        "max_steps": max_steps,
         "file": out_path.name,
         "viz_url": "/viz?file=" + quote(out_path.name) + "&run=0&depth=1",
     }
@@ -492,23 +531,22 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <div class="hint">Paste a link like https://en.wikipedia.org/wiki/Internet or type a title.</div>
 
         <label>Target article</label>
-        <input id="target" placeholder="Title or Wikipedia URL" />
+        <input id="target" value="Adolf Hitler" placeholder="Title or Wikipedia URL" />
+        <div class="hint">Pre-filled from WIKIBENCH_TARGET (Adolf Hitler by default); edit to change the goal.</div>
 
         <details>
           <summary>Advanced options</summary>
           <div class="row">
-            <div><label>Max steps</label><input id="max-steps" type="number" value="20" min="1" /></div>
+            <div><label>Max steps</label><input id="max-steps" type="number" value="20" min="1" />
+              <div class="hint" id="steps-hint">Enter a start and target article to compute the optimal path.</div>
+            </div>
             <div><label>Max retries</label><input id="max-retries" type="number" value="2" min="0" /></div>
           </div>
           <div class="row">
             <div><label>Max BFS depth</label><input id="max-depth" type="number" value="6" min="1" /></div>
             <div><label>Seed (optional)</label><input id="seed" type="number" placeholder="none" /></div>
           </div>
-          <label style="display:flex; align-items:center; gap:8px; margin-top:12px; text-transform:none;
-                        font-size:12px; color:var(--text);">
-            <input type="checkbox" id="compare" style="width:auto;" />
-            Compare against optimal path (slower, enables full scoring)
-          </label>
+          <div class="hint">The optimal path is computed automatically (cached) and enables full scoring.</div>
         </details>
 
         <button class="run primary" id="run-btn" type="button">Run episode</button>
@@ -591,8 +629,10 @@ fetch('/api/config').then(function (r) { return r.json(); }).then(function (cfg)
   if (cfg.default_provider) {
     document.getElementById('provider').value = cfg.default_provider;
   }
+  document.getElementById('target').value = cfg.default_target || 'Adolf Hitler';
   RUN_TOKEN = cfg.csrf_token || '';
   loadModels();
+  refreshOptimal();
 });
 
 // ---- Provider / searchable model combo -----------------------------------
@@ -667,44 +707,125 @@ providerEl.addEventListener('change', function () {
   loadModels();
 });
 
+// ---- Optimal path / minimum max steps ------------------------------------
+let optimalSeq = 0;
+let maxStepsEdited = false;
+function refreshOptimal() {
+  const start = document.getElementById('start').value.trim();
+  const target = document.getElementById('target').value.trim();
+  const maxDepth = parseInt(document.getElementById('max-depth').value || '6', 10);
+  const stepsEl = document.getElementById('max-steps');
+  const hint = document.getElementById('steps-hint');
+  const reqId = ++optimalSeq;
+  if (!start || !target) {
+    stepsEl.min = 1;
+    hint.textContent = 'Enter a start and target article to compute the optimal path.';
+    hint.style.color = 'var(--muted)';
+    return Promise.resolve(null);
+  }
+  hint.textContent = 'Computing optimal path (BFS)...';
+  hint.style.color = 'var(--muted)';
+  const url = '/api/optimal?start=' + encodeURIComponent(start) +
+              '&target=' + encodeURIComponent(target) +
+              '&max_depth=' + encodeURIComponent(maxDepth);
+  return fetch(url).then(function (r) {
+    return r.json().then(function (d) { return {ok: r.ok, data: d}; });
+  }).then(function (res) {
+    if (reqId !== optimalSeq) return null;
+    if (!res.ok || res.data.error) {
+      stepsEl.min = 1;
+      hint.textContent = 'Could not compute optimal path: ' + (res.data.error || 'unknown error');
+      hint.style.color = 'var(--red)';
+      return null;
+    }
+    const data = res.data;
+    if (data.optimal_hops == null) {
+      stepsEl.min = 1;
+      hint.textContent = 'No path found within BFS depth ' + maxDepth +
+        ' — no minimum enforced (raise Max BFS depth to compute one).';
+      hint.style.color = 'var(--muted)';
+      return data;
+    }
+    const minSteps = Math.max(1, data.optimal_hops);
+    const budget = Math.max(1, Math.ceil(data.optimal_hops * 1.5));
+    stepsEl.min = minSteps;
+    if (!maxStepsEdited) {
+      stepsEl.value = budget;
+    } else if (!stepsEl.value || parseInt(stepsEl.value, 10) < minSteps) {
+      stepsEl.value = minSteps;
+    }
+    hint.textContent = 'Optimal path: ' + data.optimal_hops + ' hop' +
+      (data.optimal_hops === 1 ? '' : 's') +
+      (data.elapsed_sec != null ? ' (' + data.elapsed_sec + 's)' : '') +
+      ' — default budget ' + budget + ' steps (50% extra); minimum ' + minSteps + '.';
+    hint.style.color = 'var(--muted)';
+    return data;
+  }).catch(function (e) {
+    if (reqId !== optimalSeq) return null;
+    stepsEl.min = 1;
+    hint.textContent = 'Could not compute optimal path: ' + (e.message || e);
+    hint.style.color = 'var(--red)';
+    return null;
+  });
+}
+
+document.getElementById('start').addEventListener('change', refreshOptimal);
+document.getElementById('target').addEventListener('change', refreshOptimal);
+document.getElementById('max-depth').addEventListener('change', refreshOptimal);
+document.getElementById('max-steps').addEventListener('input', function () {
+  maxStepsEdited = true;
+});
+document.getElementById('max-steps').addEventListener('change', function () {
+  const min = parseInt(this.min || '1', 10);
+  if (!this.value || parseInt(this.value, 10) < min) this.value = min;
+});
+
 // ---- Random start --------------------------------------------------------
 document.getElementById('random-start').addEventListener('click', function () {
   const btn = this;
   btn.disabled = true; btn.textContent = '...';
   fetch('/api/random_article').then(function (r) { return r.json(); }).then(function (data) {
-    if (data.title) document.getElementById('start').value = data.title;
-    else alert(data.error || 'Failed to get random article');
+    if (data.title) {
+      document.getElementById('start').value = data.title;
+      refreshOptimal();
+    } else {
+      alert(data.error || 'Failed to get random article');
+    }
   }).finally(function () { btn.disabled = false; btn.textContent = 'Random'; });
 });
 
 // ---- Run episode ---------------------------------------------------------
 const runBtn = document.getElementById('run-btn');
 runBtn.addEventListener('click', function () {
-  const payload = {
-    provider: providerEl.value,
-    model: modelEl.value.trim(),
-    start: document.getElementById('start').value.trim(),
-    target: document.getElementById('target').value.trim(),
-    max_steps: parseInt(document.getElementById('max-steps').value || '20', 10),
-    max_retries: parseInt(document.getElementById('max-retries').value || '2', 10),
-    max_depth: parseInt(document.getElementById('max-depth').value || '6', 10),
-    seed: document.getElementById('seed').value.trim(),
-    compare: document.getElementById('compare').checked
-  };
   const errEl = document.getElementById('run-error');
   errEl.textContent = '';
-  if (!payload.start || !payload.target) {
+  if (!document.getElementById('start').value.trim() || !document.getElementById('target').value.trim()) {
     errEl.textContent = 'Please enter both a start and a target article.';
     return;
   }
   runBtn.disabled = true;
-  runBtn.innerHTML = '<span class="spinner"></span>Running episode...';
+  runBtn.innerHTML = '<span class="spinner"></span>Computing optimal path...';
   document.getElementById('result-body').innerHTML = '<span class="muted">Working...</span>';
-  fetch('/api/run', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json', 'X-WikiBench-Token': RUN_TOKEN},
-    body: JSON.stringify(payload)
-  }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, data: d}; }); })
+  refreshOptimal().then(function () {
+    runBtn.innerHTML = '<span class="spinner"></span>Running episode...';
+    const minSteps = parseInt(document.getElementById('max-steps').min || '1', 10) || 1;
+    const maxStepsEl = document.getElementById('max-steps');
+    if (parseInt(maxStepsEl.value || '0', 10) < minSteps) maxStepsEl.value = minSteps;
+    const payload = {
+      provider: providerEl.value,
+      model: modelEl.value.trim(),
+      start: document.getElementById('start').value.trim(),
+      target: document.getElementById('target').value.trim(),
+      max_steps: parseInt(maxStepsEl.value || '20', 10),
+      max_retries: parseInt(document.getElementById('max-retries').value || '2', 10),
+      max_depth: parseInt(document.getElementById('max-depth').value || '6', 10),
+      seed: document.getElementById('seed').value.trim()
+    };
+    fetch('/api/run', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-WikiBench-Token': RUN_TOKEN},
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, data: d}; }); })
     .then(function (res) {
       if (!res.ok) throw new Error(res.data.error || 'Run failed');
       renderResult(res.data);
@@ -713,10 +834,11 @@ runBtn.addEventListener('click', function () {
       errEl.textContent = e.message || String(e);
       document.getElementById('result-body').innerHTML = '<span class="muted">No result.</span>';
     })
-    .finally(function () {
-      runBtn.disabled = false;
-      runBtn.textContent = 'Run episode';
-    });
+      .finally(function () {
+        runBtn.disabled = false;
+        runBtn.textContent = 'Run episode';
+      });
+  });
 });
 
 function renderResult(data) {
@@ -879,6 +1001,7 @@ class Handler(BaseHTTPRequestHandler):
             providers = detect_providers()
             has_or = bool(os.getenv("OPENROUTER_API_KEY"))
             default_provider = "openrouter" if has_or else ("ollama" if providers.get("ollama") else "auto")
+            default_target = (os.getenv("WIKIBENCH_TARGET") or "").strip() or DEFAULT_TARGET
             self._json(200, {
                 "providers": providers,
                 "has_openrouter_key": has_or,
@@ -886,6 +1009,7 @@ class Handler(BaseHTTPRequestHandler):
                     (SCRIPT_DIR / n).exists() for n in ("secrets.local", ".secrets.local")
                 ),
                 "default_provider": default_provider,
+                "default_target": default_target,
                 "csrf_token": _RUN_TOKEN,
             })
             return
@@ -894,6 +1018,25 @@ class Handler(BaseHTTPRequestHandler):
             provider = (query.get("provider") or ["openrouter"])[0]
             refresh = (query.get("refresh") or ["0"])[0] == "1"
             self._json(200, models_for_provider(provider, refresh=refresh))
+            return
+
+        if path == "/api/optimal":
+            start = normalize_wiki_input((query.get("start") or [""])[0])
+            target = normalize_wiki_input((query.get("target") or [""])[0])
+            if not start or not target:
+                self._json(400, {"error": "start and target are required"})
+                return
+            try:
+                max_depth = max(1, min(10, int((query.get("max_depth") or ["6"])[0])))
+            except ValueError:
+                max_depth = 6
+            try:
+                res = optimal_for(start, target, max_depth)
+            except Exception as e:
+                self._json(500, {"error": str(e)})
+                return
+            res["optimal_hops"] = res.get("hops")
+            self._json(200, res)
             return
 
         if path == "/api/random_article":

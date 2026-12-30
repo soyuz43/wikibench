@@ -339,8 +339,8 @@ A local front end for the CLI:
 - choose a provider and **searchable model dropdown** (OpenRouter catalogue, local Ollama models, etc.)
 - auto-reads API keys from the environment or from `secrets.local` in the repo root
   (supports `export KEY=value` and `KEY=value` lines)
-- **Random** start-article button, or paste a Wikipedia URL / type a title for start and target
-- configure max steps/retries, BFS depth, seed, and optional optimal-path comparison
+- **Random** start-article button; target article is pre-filled from `WIKIBENCH_TARGET` (defaults to `Adolf Hitler`) and can be edited to any title/Wikipedia URL
+- configure max steps/retries, BFS depth, seed; the optimal path is computed automatically, Max steps defaults to 1.5× the optimal hop count, and cannot be set below the optimal hop count (enforced both in the UI and server-side)
 - run an episode, view scores, and open the interactive path visualization
 - browse recorded runs and the leaderboard
 

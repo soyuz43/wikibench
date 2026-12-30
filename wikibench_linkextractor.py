@@ -111,34 +111,52 @@ def fetch_article_html(title: str) -> str:
 # Title normalization
 # ------------------------------------------------------
 
-def normalize_wiki_title(href: str) -> str | None:
-    if not href or not href.startswith("/wiki/"):
+def _wiki_title_raw(href: str) -> str | None:
+    """Extract the raw (still URL-encoded) article title from an anchor href.
+
+    Accepts the href forms Wikipedia has used over time:
+      - root-relative:   /wiki/Markup_language
+      - absolute URLs:   https://en.wikipedia.org/wiki/Markup_language
+      - protocol-relative: //en.wikipedia.org/wiki/Markup_language
+      - Parsoid-relative: ./Markup_language
+    Returns None for external links, other wikis, or non-article namespaces.
+    """
+    if not href:
         return None
+    href = href.strip()
+    if href.startswith("./") and not href.startswith(".//"):
+        raw = href[2:]
+    elif href.startswith("/wiki/"):
+        raw = href[len("/wiki/"):]
+    else:
+        parsed = urllib.parse.urlparse(href)
+        if not parsed.netloc:
+            return None
+        if parsed.netloc.lower() not in ("en.wikipedia.org", "en.m.wikipedia.org"):
+            return None
+        if not parsed.path.startswith("/wiki/"):
+            return None
+        raw = parsed.path[len("/wiki/"):]
 
-    tail = href.split("/wiki/", 1)[1]
-    tail = tail.split("#", 1)[0].split("?", 1)[0]
-    if not tail:
-        return None
-
-    if any(tail.startswith(ns) for ns in BAD_PREFIXES):
-        return None
-
-    decoded = urllib.parse.unquote(tail)
-    return decoded.replace("_", " ")
-
-
-def normalize_wiki_title_preserve_underscore(href: str) -> str | None:
-    if not href or not href.startswith("/wiki/"):
-        return None
-
-    raw = href.split("/wiki/", 1)[1]
     raw = raw.split("#", 1)[0].split("?", 1)[0]
     if not raw:
         return None
-
     if any(raw.startswith(ns) for ns in BAD_PREFIXES):
         return None
+    return raw
 
+
+def normalize_wiki_title(href: str) -> str | None:
+    raw = _wiki_title_raw(href)
+    if raw is None:
+        return None
+    return urllib.parse.unquote(raw).replace("_", " ")
+
+
+def normalize_wiki_title_preserve_underscore(href: str) -> str | None:
+    raw = _wiki_title_raw(href)
+    if raw is None:
+        return None
     return urllib.parse.unquote(raw)
 
 
@@ -232,6 +250,10 @@ def extract_link_titles(html_page: str) -> list[str]:
     content = soup.find("div", {"id": "mw-content-text"})
     if content:
         content = content.find("div", class_="mw-parser-output") or content
+    else:
+        # Parsoid/API output is a bare <div class="mw-parser-output"> without
+        # the #mw-content-text wrapper.
+        content = soup.find("div", class_="mw-parser-output") or soup
     if not content:
         return []
 
