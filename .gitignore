@@ -33,6 +33,7 @@ visited.json
 # IDE settings
 .vscode/
 .idea/
+.pi/
 
 # Local secrets
 secrets.local
