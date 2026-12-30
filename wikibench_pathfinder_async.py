@@ -184,8 +184,9 @@ class RateLimiter:
     """Thread-safe token bucket shared by all concurrent searches (~ MAX_RPS/s)."""
     def __init__(self, rate: float):
         self.rate = max(rate, 0.1)
+        self._capacity = max(1.0, self.rate)
         self._last = time.monotonic()
-        self._allowance = self.rate
+        self._allowance = self._capacity
         # threading.Lock (not asyncio.Lock) so separate asyncio.run() searches
         # running in different server threads still share one politeness budget.
         self._lock = threading.Lock()
@@ -197,8 +198,8 @@ class RateLimiter:
                 elapsed = now - self._last
                 self._last = now
                 self._allowance += elapsed * self.rate
-                if self._allowance > self.rate:
-                    self._allowance = self.rate
+                if self._allowance > self._capacity:
+                    self._allowance = self._capacity
                 if self._allowance >= 1.0:
                     self._allowance -= 1.0
                     return
@@ -225,8 +226,14 @@ async def fetch_visible_links(session: aiohttp.ClientSession, title: str, limite
         return filtered
 
     title_norm = title.replace(" ", "_")
-    url = f"{API_URL}?action=parse&page={title_norm}&prop=text&format=json&redirects=1"
-    debug(f"[FETCH] {title}: requesting {url}")
+    params = {
+        "action": "parse",
+        "page": title_norm,
+        "prop": "text",
+        "format": "json",
+        "redirects": 1,
+    }
+    debug(f"[FETCH] {title}: requesting {API_URL} with params={params}")
 
     # polite limiter + robust retry/backoff
     attempt = 0
@@ -235,7 +242,7 @@ async def fetch_visible_links(session: aiohttp.ClientSession, title: str, limite
         await (limiter or rate_limiter).acquire()
         attempt += 1
         try:
-            async with session.get(url, allow_redirects=True, headers=HEADERS) as resp:
+            async with session.get(API_URL, params=params, allow_redirects=True, headers=HEADERS) as resp:
                 status = resp.status
                 debug(f"[HTTP] {title}: status={status} attempt={attempt}")
                 if status == 200:
@@ -443,9 +450,8 @@ async def bidirectional_bfs(start, target, visualize=False, max_depth=6, info=No
         else:
             finished = True
 
-    if info["complete"] and not finished and front:
-        info["complete"] = False
-        info["reason"] = info.get("reason") or "depth_limit"
+    if info.get("reason") is None:
+        info["reason"] = "depth_limit" if front else "no_path"
     if visualize:
         plt.ioff()
         plt.show()

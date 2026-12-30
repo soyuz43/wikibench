@@ -727,13 +727,30 @@ def compute_optimal_path(start_title: str, target_title: str, max_depth: Optiona
         max_depth = int(os.getenv("WIKIBENCH_MAX_DEPTH", "6"))
     info(f"Computing optimal path for: {start} → {target} (max_depth={max_depth})")
     t0 = time.time()
+    search_info: Dict[str, Any] = {}
     path, meeting_node, parent_start, parent_target = asyncio.run(
-        bidirectional_bfs(start, target, visualize=False, max_depth=max_depth)
+        bidirectional_bfs(
+            start, target, visualize=False, max_depth=max_depth, info=search_info
+        )
     )
     dt = time.time() - t0
     if path:
-        return {"path": path, "hops": len(path) - 1, "elapsed_sec": round(dt, 2)}
-    return {"path": None, "hops": None, "elapsed_sec": round(dt, 2)}
+        return {
+            "path": path,
+            "hops": len(path) - 1,
+            "elapsed_sec": round(dt, 2),
+            "complete": True,
+            "reason": search_info.get("reason"),
+        }
+    return {
+        "path": None,
+        "hops": None,
+        "elapsed_sec": round(dt, 2),
+        "complete": bool(search_info.get("complete", True)),
+        "reason": search_info.get("reason") or "no_path",
+        "pages_fetched": search_info.get("pages_fetched", 0),
+        "fetch_failures": search_info.get("fetch_failures", 0),
+    }
 
 # ---------------------------------------------------------------------------
 # Persist results

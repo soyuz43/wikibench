@@ -805,9 +805,22 @@ function refreshOptimal() {
     if (data.optimal_hops == null) {
       stepsEl.min = 1;
       if (!maxStepsEdited) stepsEl.value = 20;
-      hint.textContent = 'No path found within BFS depth ' + maxDepth +
-        ' — no minimum enforced (raise Max BFS depth to compute one).';
-      hint.style.color = 'var(--muted)';
+      const reason = data.reason || 'no_path';
+      let why;
+      if (reason === 'page_limit') {
+        why = 'Optimal-path search stopped at the Wikipedia page-work limit — no minimum enforced; retry or narrow the task.';
+      } else if (reason === 'time_limit') {
+        why = 'Optimal-path search stopped at the time limit — no minimum enforced; retry or narrow the task.';
+      } else if (reason === 'fetch_failure') {
+        why = 'Optimal-path search stopped because a Wikipedia page could not be fetched — no minimum enforced; retry.';
+      } else if (reason === 'depth_limit') {
+        why = 'No path found within BFS depth ' + maxDepth +
+          ' — no minimum enforced (raise Max BFS depth to compute one).';
+      } else {
+        why = 'No path found within BFS depth ' + maxDepth + ' — no minimum enforced.';
+      }
+      hint.textContent = why;
+      hint.style.color = reason === 'fetch_failure' ? 'var(--red)' : 'var(--muted)';
       return data;
     }
     const minSteps = Math.max(1, data.optimal_hops);
