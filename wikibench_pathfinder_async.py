@@ -17,6 +17,7 @@ import sys
 import json
 import time
 import asyncio
+import threading
 import aiohttp
 import urllib.parse
 import networkx as nx
@@ -67,6 +68,14 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
+API_URL = "https://en.wikipedia.org/w/api.php"
+
+# Work limits for a single path search. A search that exceeds them returns an
+# explicit "incomplete" result instead of running unbounded.
+MAX_SEARCH_PAGES = int(os.getenv("WIKIBENCH_MAX_SEARCH_PAGES", "400"))
+MAX_SEARCH_SECONDS = float(os.getenv("WIKIBENCH_MAX_SEARCH_SECONDS", "120"))
+MAX_BACKLINKS = int(os.getenv("WIKIBENCH_MAX_BACKLINKS", "5000"))
+
 # Politeness / concurrency (defaults: ~6 rps; 8 concurrent connections)
 MAX_RPS = float(os.getenv("WIKIBENCH_MAX_RPS", "6"))
 MAX_CONCURRENCY = int(
@@ -80,25 +89,65 @@ MAX_RETRIES = 5
 # Cache Helpers
 # ------------------------------------------------------
 
+# Bump this whenever the link-extraction semantics change: entries written by
+# an older extractor are invalidated instead of being reused (they may contain
+# empty or wrong link lists).
+LINK_CACHE_VERSION = 2
+
+
 def cache_path(title: str) -> str:
     safe = title.replace("/", "_").replace(" ", "_")
     return os.path.join(CACHE_DIR, f"{safe}.json")
 
 
 def load_cached_links(title: str):
+    """Return cached links for `title`, or None when there is no usable entry.
+
+    Cache entries are versioned. Entries written by an older extractor (bare
+    JSON lists, or a different version) are treated as a cache miss so the page
+    is fetched again with the current extraction rules.
+    """
     path = cache_path(title)
-    if os.path.exists(path):
-        debug(f"Loading cached links for {title} from {path}")
+    if not os.path.exists(path):
+        return None
+    try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        debug(f"Ignoring unreadable cache entry for {title}: {e}")
+        return None
+    if isinstance(data, dict) and data.get("v") == LINK_CACHE_VERSION:
+        links = data.get("links")
+        if isinstance(links, list):
+            debug(f"Loading cached links for {title} from {path}")
+            return links
+        return None
+    debug(f"Discarding stale cache entry for {title} (version mismatch)")
     return None
 
 
 def save_cached_links(title: str, links):
+    """Atomically write the link cache entry for `title`.
+
+    The write goes to a unique temp file first and is then moved into place, so
+    a concurrent reader never observes a half-written file.
+    """
     path = cache_path(title)
     debug(f"Saving {len(links)} links for {title} to {path}")
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(links, f)
+    payload = {"v": LINK_CACHE_VERSION, "links": links}
+    tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except OSError as e:
+        debug(f"Could not write cache entry for {title}: {e}")
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
 
 
 # ------------------------------------------------------
@@ -127,30 +176,36 @@ def should_exclude(title: str) -> bool:
 # Async Fetching (Visible Links) + Politeness
 # ------------------------------------------------------
 
+class FetchError(RuntimeError):
+    """Raised when a page could not be fetched or parsed from Wikipedia."""
+
+
 class RateLimiter:
-    """Simple token bucket ~ MAX_RPS per second for all tasks."""
+    """Thread-safe token bucket shared by all concurrent searches (~ MAX_RPS/s)."""
     def __init__(self, rate: float):
         self.rate = max(rate, 0.1)
+        self._capacity = max(1.0, self.rate)
         self._last = time.monotonic()
-        self._allowance = self.rate
-        self._lock = asyncio.Lock()
+        self._allowance = self._capacity
+        # threading.Lock (not asyncio.Lock) so separate asyncio.run() searches
+        # running in different server threads still share one politeness budget.
+        self._lock = threading.Lock()
 
     async def acquire(self):
-        async with self._lock:
-            now = time.monotonic()
-            elapsed = now - self._last
-            self._last = now
-            self._allowance += elapsed * self.rate
-            if self._allowance > self.rate:
-                self._allowance = self.rate
-            if self._allowance < 1.0:
-                # sleep until 1 token available
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                elapsed = now - self._last
+                self._last = now
+                self._allowance += elapsed * self.rate
+                if self._allowance > self._capacity:
+                    self._allowance = self._capacity
+                if self._allowance >= 1.0:
+                    self._allowance -= 1.0
+                    return
                 wait = (1.0 - self._allowance) / self.rate
-                debug(f"RateLimiter sleeping {wait:.3f}s")
-                await asyncio.sleep(wait)
-                self._allowance = 0.0
-            else:
-                self._allowance -= 1.0
+            debug(f"RateLimiter sleeping {wait:.3f}s")
+            await asyncio.sleep(wait)
 
 
 rate_limiter = RateLimiter(MAX_RPS)
@@ -171,8 +226,14 @@ async def fetch_visible_links(session: aiohttp.ClientSession, title: str, limite
         return filtered
 
     title_norm = title.replace(" ", "_")
-    url = f"https://en.wikipedia.org/wiki/{title_norm}"
-    debug(f"[FETCH] {title}: requesting {url}")
+    params = {
+        "action": "parse",
+        "page": title_norm,
+        "prop": "text",
+        "format": "json",
+        "redirects": 1,
+    }
+    debug(f"[FETCH] {title}: requesting {API_URL} with params={params}")
 
     # polite limiter + robust retry/backoff
     attempt = 0
@@ -181,11 +242,23 @@ async def fetch_visible_links(session: aiohttp.ClientSession, title: str, limite
         await (limiter or rate_limiter).acquire()
         attempt += 1
         try:
-            async with session.get(url, allow_redirects=True) as resp:
+            async with session.get(API_URL, params=params, allow_redirects=True, headers=HEADERS) as resp:
                 status = resp.status
                 debug(f"[HTTP] {title}: status={status} attempt={attempt}")
                 if status == 200:
-                    html = await resp.text(errors="ignore")
+                    raw = await resp.text(errors="ignore")
+                    try:
+                        data = json.loads(raw)
+                    except ValueError:
+                        # Keep compatibility with simple HTML fixtures/responses.
+                        html = raw
+                        break
+                    if isinstance(data, dict) and "error" in data:
+                        raise FetchError(f"Wikipedia API error for {title}: {data['error']}")
+                    try:
+                        html = data["parse"]["text"]["*"]
+                    except (KeyError, TypeError):
+                        raise FetchError(f"Wikipedia API returned no HTML for {title}")
                     break
                 elif status in (429, 500, 502, 503, 504):
                     backoff = (2 ** (attempt - 1)) + (0.1 * attempt)
@@ -193,7 +266,9 @@ async def fetch_visible_links(session: aiohttp.ClientSession, title: str, limite
                     await asyncio.sleep(backoff)
                 else:
                     print(f"[WARN] Failed to fetch {title} ({status})")
-                    return []
+                    raise FetchError(f"Failed to fetch {title} ({status})")
+        except FetchError:
+            raise
         except Exception as e:
             backoff = (2 ** (attempt - 1)) + (0.1 * attempt)
             print(f"[WARN] Network error fetching {title}: {e}; backoff {backoff:.2f}s")
@@ -201,7 +276,7 @@ async def fetch_visible_links(session: aiohttp.ClientSession, title: str, limite
 
     if html is None:
         debug(f"[FETCH] {title}: no HTML after {MAX_RETRIES} attempts")
-        return []
+        raise FetchError(f"Failed to fetch {title} after {MAX_RETRIES} attempts")
 
     # 🌟 NEW: extract all visible link titles using your shared extractor module
     raw_links = extract_link_titles(html)
@@ -229,32 +304,47 @@ async def verify_path(session: aiohttp.ClientSession, path: list[str], limiter=N
 
 
 # ------------------------------------------------------
-# Bidirectional BFS
+# BFS
 # ------------------------------------------------------
 
-async def bidirectional_bfs(start, target, visualize=False, max_depth=6):
+async def bidirectional_bfs(start, target, visualize=False, max_depth=6, info=None):
     """
-    Perform bidirectional BFS with visible link fetching and hop verification.
+    Find a shortest *directed* visible-link path from start to target.
+
+    Wikipedia links are directed (A linking to B does not imply B links to A),
+    so the target side cannot simply follow outgoing links backwards.  A
+    level-by-level forward BFS guarantees the first path found is shortest.
+    max_depth keeps its historical "per side" meaning: up to 2*max_depth hops.
+
     Returns: (path, meeting_node, parent_start, parent_target)
       - path: list[str] | None
       - meeting_node: str | None
       - parent_start: dict[child->parent] from the forward search
-      - parent_target: dict[child->parent] from the backward search
+      - parent_target: dict[child->parent] (kept for API compatibility)
     """
+    if info is None:
+        info = {}
+    info.update({
+        "complete": True,
+        "fetch_failures": 0,
+        "pages_fetched": 0,
+        "reason": None,
+    })
+
     if start == target:
         return [start], start, {}, {}
 
-    # frontier maps: node -> path so far (kept for intersection checks)
-    front_start = {start: [start]}
-    front_target = {target: [target]}
-    visited_start = {start}
-    visited_target = {target}
+    max_depth = max(0, int(max_depth))
+    max_hops = max_depth * 2
+    start_time = time.monotonic()
+    deadline = start_time + MAX_SEARCH_SECONDS
 
-    # parent maps for visualization
+    visited_start = {start}
     parent_start: dict[str, str] = {}
     parent_target: dict[str, str] = {}
-
-    meeting_node = None
+    front = [start]
+    pages_fetched = 0
+    finished = False
 
     G = nx.Graph()
     G.add_nodes_from([start, target])
@@ -267,93 +357,101 @@ async def bidirectional_bfs(start, target, visualize=False, max_depth=6):
     connector = aiohttp.TCPConnector(limit=MAX_CONCURRENCY)
     timeout = aiohttp.ClientTimeout(total=30)
     async with aiohttp.ClientSession(headers=HEADERS, connector=connector, timeout=timeout) as session:
-        # One limiter per event loop / search avoids sharing an asyncio.Lock
-        # across separate asyncio.run() calls.
-        limiter = RateLimiter(MAX_RPS)
+        limiter = rate_limiter
         depth = 0
-        while front_start and front_target and depth < max_depth:
+        while front and depth < max_hops:
             depth += 1
-            print(f"[INFO] Depth {depth} | frontier sizes: {len(front_start)} & {len(front_target)}")
-            debug(f"[FRONT] start: {list(front_start.keys())[:5]} ...")
-            debug(f"[FRONT] target: {list(front_target.keys())[:5]} ...")
+            remaining_time = deadline - time.monotonic()
+            if remaining_time <= 0:
+                info["complete"] = False
+                info["reason"] = "time_limit"
+                print(f"[INFO] Search stopped: time limit ({MAX_SEARCH_SECONDS}s) exceeded")
+                break
+            if pages_fetched + len(front) > MAX_SEARCH_PAGES:
+                info["complete"] = False
+                info["reason"] = "page_limit"
+                print(f"[INFO] Search stopped: page limit ({MAX_SEARCH_PAGES} pages) exceeded")
+                break
 
-            # -------- Expand from start side
-            new_front = {}
-            tasks = [asyncio.create_task(fetch_visible_links(session, n, limiter=limiter)) for n in front_start]
-            results = await asyncio.gather(*tasks)
+            print(f"[INFO] Depth {depth} | frontier size: {len(front)}")
+            debug(f"[FRONT] {front[:10]} ...")
 
-            for node, links in zip(front_start, results):
-                debug(f"[EXPAND start] {node}: {len(links)} links")
+            tasks = [
+                asyncio.create_task(fetch_visible_links(session, n, limiter=limiter))
+                for n in front
+            ]
+            pages_fetched += len(front)
+            info["pages_fetched"] = pages_fetched
+            try:
+                results = await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=remaining_time,
+                )
+            except asyncio.TimeoutError:
+                info["complete"] = False
+                info["reason"] = "time_limit"
+                print(f"[INFO] Search stopped: time limit ({MAX_SEARCH_SECONDS}s) exceeded")
+                break
+
+            new_front: list[str] = []
+            fetch_failed = False
+            found_path = None
+
+            for node, links in zip(front, results):
+                if isinstance(links, BaseException):
+                    if isinstance(links, asyncio.CancelledError):
+                        raise links
+                    fetch_failed = True
+                    info["fetch_failures"] += 1
+                    print(f"[WARN] Failed to expand {node}: {links}")
+                    continue
+                if not links:
+                    debug(f"[EXPAND] {node}: 0 links")
+                    continue
+                debug(f"[EXPAND] {node}: {len(links)} links")
                 for link in links:
-                    if link not in visited_start:
-                        visited_start.add(link)
-                        parent_start[link] = node
-                        new_path = front_start[node] + [link]
-                        new_front[link] = new_path
-                        G.add_edge(node, link)
+                    if link in visited_start:
+                        continue
+                    visited_start.add(link)
+                    parent_start[link] = node
+                    G.add_edge(node, link)
+                    if link == target:
+                        path = [target]
+                        cur = target
+                        while cur in parent_start:
+                            cur = parent_start[cur]
+                            path.append(cur)
+                        path.reverse()
+                        found_path = path
+                        break
+                    new_front.append(link)
+                if found_path is not None:
+                    break
 
-                        if link in front_target:
-                            # found meeting
-                            meeting_node = link
-                            debug(f"[MEET] at {meeting_node} from start-side expansion")
-                            path1 = new_path
-                            path2 = front_target[link]
-                            full = path1 + path2[::-1][1:]
-                            if await verify_path(session, full, limiter=limiter):
-                                if visualize:
-                                    pos = nx.spring_layout(G, pos=pos, fixed=list(pos.keys()), k=0.8)
-                                    visualize_graph(G, link, target, pos)
-                                    plt.ioff()
-                                    plt.show()
-                                return full, meeting_node, parent_start, parent_target
-                            else:
-                                print("[INFO] Discarded false path after verification; continuing.")
-                                if visualize:
-                                    pos = nx.spring_layout(G, pos=pos, fixed=list(pos.keys()), k=0.8)
-                                    visualize_graph(G, link, target, pos)
+            if found_path is not None:
+                debug(f"[PATH] found in {len(found_path) - 1} hops: {' -> '.join(found_path)}")
+                if visualize:
+                    pos = nx.spring_layout(G, pos=pos, fixed=list(pos.keys()), k=0.8)
+                    visualize_graph(G, target, target, pos)
+                    plt.ioff()
+                    plt.show()
+                return found_path, target, parent_start, parent_target
 
-            front_start = new_front
+            if fetch_failed:
+                info["complete"] = False
+                info["reason"] = "fetch_failure"
+                break
 
-            # -------- Expand from target side
-            new_front = {}
-            tasks = [asyncio.create_task(fetch_visible_links(session, n, limiter=limiter)) for n in front_target]
-            results = await asyncio.gather(*tasks)
-
-            for node, links in zip(front_target, results):
-                debug(f"[EXPAND target] {node}: {len(links)} links")
-                for link in links:
-                    if link not in visited_target:
-                        visited_target.add(link)
-                        parent_target[link] = node
-                        new_path = front_target[node] + [link]
-                        new_front[link] = new_path
-                        G.add_edge(node, link)
-
-                        if link in front_start:
-                            meeting_node = link
-                            debug(f"[MEET] at {meeting_node} from target-side expansion")
-                            path1 = front_start[link]
-                            path2 = new_path
-                            full = path1 + path2[::-1][1:]
-                            if await verify_path(session, full, limiter=limiter):
-                                if visualize:
-                                    pos = nx.spring_layout(G, pos=pos, fixed=list(pos.keys()), k=0.8)
-                                    visualize_graph(G, link, target, pos)
-                                    plt.ioff()
-                                    plt.show()
-                                return full, meeting_node, parent_start, parent_target
-                            else:
-                                print("[INFO] Discarded false path after verification; continuing.")
-                                if visualize:
-                                    pos = nx.spring_layout(G, pos=pos, fixed=list(pos.keys()), k=0.8)
-                                    visualize_graph(G, link, target, pos)
-
-            front_target = new_front
+            front = new_front
 
             if visualize:
                 pos = nx.spring_layout(G, pos=pos, fixed=list(pos.keys()), k=0.8)
                 visualize_graph(G, None, target, pos)
+        else:
+            finished = True
 
+    if info.get("reason") is None:
+        info["reason"] = "depth_limit" if front else "no_path"
     if visualize:
         plt.ioff()
         plt.show()

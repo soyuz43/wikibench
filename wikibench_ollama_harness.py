@@ -165,7 +165,10 @@ def render_prompt(template: Dict[str, Any],
       - {{ARTICLE_HTML}}
     """
     yaml_text = yaml.dump(template, sort_keys=False, allow_unicode=True, width=100000)
-    yaml_text = yaml_text.replace("{{TARGET_TITLE}}", target_title)
+    # Show the target as a natural article title (spaces, not underscores) so it
+    # matches the <link title="..."> form the model sees on each page.
+    target_display = target_title.replace("_", " ")
+    yaml_text = yaml_text.replace("{{TARGET_TITLE}}", target_display)
     yaml_text = yaml_text.replace("{{VISITED_JSON}}", json.dumps(visited, ensure_ascii=False))
     yaml_text = yaml_text.replace("{{ARTICLE_HTML}}", html_snippet)
     return f"# WikiBench Prompt\n{yaml_text}"
@@ -645,7 +648,7 @@ def run_navigation(model: str,
             # Retry with strict feedback
             warn(f"Invalid selection (attempt {attempt}/{max_retries}): {raw.splitlines()[0:1] or ['<empty>']} — {invalid_reason}")
             if attempt <= max_retries:
-                prompt = prompt + build_strict_feedback(available_map, target_norm)
+                prompt = prompt + build_strict_feedback(available_map, target)
 
         # Record step trace
         chosen_title = None
@@ -724,13 +727,30 @@ def compute_optimal_path(start_title: str, target_title: str, max_depth: Optiona
         max_depth = int(os.getenv("WIKIBENCH_MAX_DEPTH", "6"))
     info(f"Computing optimal path for: {start} → {target} (max_depth={max_depth})")
     t0 = time.time()
+    search_info: Dict[str, Any] = {}
     path, meeting_node, parent_start, parent_target = asyncio.run(
-        bidirectional_bfs(start, target, visualize=False, max_depth=max_depth)
+        bidirectional_bfs(
+            start, target, visualize=False, max_depth=max_depth, info=search_info
+        )
     )
     dt = time.time() - t0
     if path:
-        return {"path": path, "hops": len(path) - 1, "elapsed_sec": round(dt, 2)}
-    return {"path": None, "hops": None, "elapsed_sec": round(dt, 2)}
+        return {
+            "path": path,
+            "hops": len(path) - 1,
+            "elapsed_sec": round(dt, 2),
+            "complete": True,
+            "reason": search_info.get("reason"),
+        }
+    return {
+        "path": None,
+        "hops": None,
+        "elapsed_sec": round(dt, 2),
+        "complete": bool(search_info.get("complete", True)),
+        "reason": search_info.get("reason") or "no_path",
+        "pages_fetched": search_info.get("pages_fetched", 0),
+        "fetch_failures": search_info.get("fetch_failures", 0),
+    }
 
 # ---------------------------------------------------------------------------
 # Persist results
